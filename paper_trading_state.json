@@ -5,7 +5,7 @@
   "position": "CASH",
   "entry_price": 0.0,
   "entry_time_utc": "",
-  "last_evaluated_candle_ms": 1796256000000,
+  "last_evaluated_candle_ms": 1796342400000,
   "trades": [],
   "last_signal": "CASH",
   "last_touch_alerts": {},
@@ -15,24 +15,31 @@
   "last_dip_alert_candle_ms": 1796349900000,
   "notify_next_5m_close": false,
   "dip_initial_seed": 10000.0,
-  "dip_cash": 10000.0,
-  "open_dip": {
-    "signal_candle_ms": 1796349900000,
-    "entry_open_ms": 1796350200000,
-    "exit_open_ms": 1796436600000,
-    "hold_bars": 288,
-    "entry_ref_price": 52626.0,
-    "entry_live_price": 52442.3,
-    "entry_fill": 52652.312999999995,
-    "qty": 0.18964071846759228,
-    "cost_basis": 10000.0,
-    "entry_fee": 14.977533699450824,
-    "drop_pct_actual": -11.65408806826338,
-    "vol_ratio": 5.532759299777251,
-    "entry_time_utc": "2026-12-04 02:10 UTC",
-    "entry_alert_sent": true
-  },
-  "dip_trades": [],
+  "dip_cash": 8309.87787876865,
+  "open_dip": null,
+  "dip_trades": [
+    {
+      "status": "CLOSED_TIME",
+      "signal_candle_ms": 1796349900000,
+      "entry_open_ms": 1796350200000,
+      "exit_open_ms": 1796436600000,
+      "hold_bars": 288,
+      "entry_time": "2026-12-04 02:10 UTC",
+      "exit_time": "2026-12-05 02:10 UTC",
+      "entry_price": 52652.312999999995,
+      "entry_ref_price": 52626.0,
+      "entry_live_price": 52442.3,
+      "exit_price": 43884.88658,
+      "exit_ref_price": 43906.84,
+      "exit_fee": 12.48354213135,
+      "pnl": -1690.1221212313503,
+      "pnl_pct": -16.9012212123135,
+      "drop_pct_actual": -11.65408806826338,
+      "vol_ratio": 5.532759299777251,
+      "reason": "288봉(24h) 고정 시간청산",
+      "exit_alert_sent": true
+    }
+  ],
   "last_regime_is_bull": false,
   "oos_start_utc": "2026-11-19T00:00:00Z",
   "oos_start_btc_price": 61986.73,
@@ -127,9 +134,15 @@
       "equity": 10000.0,
       "btc_price": 52853.16,
       "position": "CASH"
+    },
+    {
+      "date": "2026-12-04",
+      "equity": 10000.0,
+      "btc_price": 45500.0,
+      "position": "CASH"
     }
   ],
-  "realized_vol_20d": 59.73576755306451,
+  "realized_vol_20d": 81.36820554048857,
   "tranche_active": [
     0,
     0
