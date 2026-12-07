@@ -1,6 +1,6 @@
 {
   "initial_seed": 10000.0,
-  "cash": 10000.0,
+  "cash": 8433.604132643091,
   "btc_qty": 0.0,
   "position": "CASH",
   "entry_price": 0.0,
@@ -37,7 +37,8 @@
       "drop_pct_actual": -11.65408806826338,
       "vol_ratio": 5.532759299777251,
       "reason": "288봉(24h) 고정 시간청산",
-      "exit_alert_sent": true
+      "exit_alert_sent": true,
+      "applied_to_main_cash": true
     },
     {
       "status": "CLOSED_TIME",
@@ -58,7 +59,8 @@
       "drop_pct_actual": -13.924360549309856,
       "vol_ratio": 4.538014310480473,
       "reason": "288봉(24h) 고정 시간청산",
-      "exit_alert_sent": true
+      "exit_alert_sent": true,
+      "applied_to_main_cash": true
     }
   ],
   "last_regime_is_bull": false,
@@ -164,13 +166,13 @@
     },
     {
       "date": "2026-12-05",
-      "equity": 10000.0,
+      "equity": 8309.88,
       "btc_price": 43078.71,
       "position": "CASH"
     },
     {
       "date": "2026-12-06",
-      "equity": 10000.0,
+      "equity": 8433.6,
       "btc_price": 46428.74,
       "position": "CASH"
     }

@@ -109,14 +109,15 @@ def format_trades_report_text(config, state):
         sections.append("\n".join(lines))
 
     summary = summarize_dip_ledger(config, state)
-    dip_lines = ["<b>⚡ [2시간 단타 모의 원장]</b>"]
+    hold_h = max(1, _safe_int(config.get("dip_alert_hold_bars", 24), 24)) * 5 / 60.0
+    dip_lines = [f"<b>⚡ [{hold_h:g}시간 단타 모의 원장]</b>"]
     if isinstance(open_dip, dict):
         entry_ref = _pick_positive_price(open_dip.get("entry_ref_price"), open_dip.get("entry_fill"))
         ex_ms = _safe_int(open_dip.get("exit_open_ms", 0), 0)
         ex_str = datetime.fromtimestamp(ex_ms / 1000.0, tz=timezone.utc).strftime('%H:%M UTC') if ex_ms > 0 else "시간 미정"
         dip_lines.append(f"• ⏳ <b>진행 중:</b> 진입 기준가 ${entry_ref:,.2f} (예정 청산 {ex_str})")
     if not dip_trades and not isinstance(open_dip, dict):
-        dip_lines.append("• 아직 체결된 2시간 단타 기록이 없습니다.")
+        dip_lines.append(f"• 아직 체결된 {hold_h:g}시간 단타 기록이 없습니다.")
     else:
         dip_lines.append(
             f"• 누적: {summary['closed_count']}회 청산 ({summary['wins']}승 {summary['losses']}패 · "

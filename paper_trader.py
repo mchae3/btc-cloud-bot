@@ -208,6 +208,26 @@ def _pick_positive_price(*candidates, fallback=0.0):
     return _safe_float(fallback, 0.0)
 
 
+def compute_account_equity(state, current_btc_price=None):
+    """Return unified total paper account equity (idle cash + trend BTC + active funded dip BTC)."""
+    p = _safe_float(current_btc_price, 0.0)
+    cash = _safe_float(state.get("cash", 0.0), 0.0)
+    btc_qty = _safe_float(state.get("btc_qty", 0.0), 0.0)
+    if btc_qty > 0.0:
+        trend_val = btc_qty * p if p > 0.0 else _safe_float(state.get("cost_basis", 0.0), 0.0)
+    else:
+        trend_val = 0.0
+    dip_val = 0.0
+    open_dip = state.get("open_dip")
+    if isinstance(open_dip, dict) and open_dip.get("funded_from_main_cash"):
+        d_qty = _safe_float(open_dip.get("qty", 0.0), 0.0)
+        if p > 0.0 and d_qty > 0.0:
+            dip_val = d_qty * p
+        else:
+            dip_val = _safe_float(open_dip.get("cost_basis", 0.0), 0.0)
+    return cash + trend_val + dip_val
+
+
 def _required_daily_limit(config, min_limit=250):
     cfg = config if isinstance(config, dict) else {}
     lens = [
@@ -393,6 +413,11 @@ def sync_state_from_cloud(state, state_path=STATE_PATH, url=CLOUD_STATE_RAW_URL,
             if k in remote and state.get(k) != remote[k]:
                 state[k] = remote[k]
                 dirty = True
+        if r_eval >= l_eval and len(r_trades) >= len(l_trades):
+            for k in ("cash", "oos_equity_history"):
+                if k in remote and state.get(k) != remote[k]:
+                    state[k] = remote[k]
+                    dirty = True
         r_dip_ts = float(remote.get("last_dip_alert_ts", 0.0) or 0.0)
         if r_dip_ts > _safe_float(state.get("last_dip_alert_ts", 0.0), 0.0):
             state["last_dip_alert_ts"] = r_dip_ts
@@ -911,23 +936,22 @@ def evaluate_signal_and_step(config, state, manual_check=False, state_path=STATE
                     if target_pos == "BTC":
                         cash = float(state.get("cash", config.get("initial_seed_usdt", 10000.0)))
                         buy_fill = step_fill_price * (1.0 + slip_rate)
-                        qty = cash / (buy_fill * (1.0 + fee_rate))
-                        fee = qty * buy_fill * fee_rate
-                        state["cash"] = 0.0
-                        state["btc_qty"] = qty
-                        state["cost_basis"] = cash
-                        state["position"] = "BTC"
-                        state["entry_price"] = buy_fill
-                        state["entry_time_utc"] = datetime.now(timezone.utc).isoformat()
 
-                        # Canonical Model C Combined rule: if an active 2h dip trade spans across or expires at
+                        # Canonical Model C Combined rule: if an active dip trade spans across or expires at
                         # daily BTC buy open (exit_open_ms >= daily_fill_open_ms), promote into trend without selling.
                         promoted_dip = None
                         daily_fill_open_ms = int(completed_candle["close_time_ms"]) + 1
                         open_dip = state.get("open_dip")
+                        dip_funded = False
+                        dip_qty_carry = 0.0
+                        dip_basis_carry = 0.0
                         if isinstance(open_dip, dict) and _safe_int(open_dip.get("exit_open_ms", 0), 0) >= daily_fill_open_ms:
                             dip_entry_ref = float(open_dip.get("entry_ref_price") or open_dip.get("entry_fill") or step_fill_price)
                             handoff_ret_pct = ((step_fill_price / dip_entry_ref) - 1.0) * 100.0 if dip_entry_ref > 0 else 0.0
+                            dip_funded = bool(open_dip.get("funded_from_main_cash"))
+                            if dip_funded:
+                                dip_qty_carry = float(open_dip.get("qty", 0.0))
+                                dip_basis_carry = float(open_dip.get("cost_basis", 0.0))
                             promoted_dip = {
                                 "status": "PROMOTED_TO_TREND",
                                 "signal_candle_ms": open_dip.get("signal_candle_ms", 0),
@@ -950,6 +974,17 @@ def evaluate_signal_and_step(config, state, manual_check=False, state_path=STATE
                             if open_dip.get("cost_basis"):
                                 state["dip_cash"] = float(open_dip["cost_basis"])
                             state["open_dip"] = None
+
+                        add_qty = (cash / (buy_fill * (1.0 + fee_rate))) if cash > 1e-6 else 0.0
+                        fee = add_qty * buy_fill * fee_rate
+                        qty = dip_qty_carry + add_qty
+                        total_basis = dip_basis_carry + cash
+                        state["cash"] = 0.0
+                        state["btc_qty"] = qty
+                        state["cost_basis"] = total_basis
+                        state["position"] = "BTC"
+                        state["entry_price"] = (total_basis / (qty * (1.0 + fee_rate))) if (dip_funded and qty > 0) else buy_fill
+                        state["entry_time_utc"] = datetime.now(timezone.utc).isoformat()
 
                         trade_executed = True
                         trade_info = {
@@ -1014,6 +1049,41 @@ def evaluate_signal_and_step(config, state, manual_check=False, state_path=STATE
                 if abs(target_w - prev_w) > 1e-6:
                     cash = float(state.get("cash", config.get("initial_seed_usdt", 10000.0)))
                     cur_qty = float(state.get("btc_qty", 0.0))
+                    promoted_dip = None
+                    daily_fill_open_ms = int(completed_candle["close_time_ms"]) + 1
+                    open_dip = state.get("open_dip")
+                    if target_w > 1e-9 and isinstance(open_dip, dict) and _safe_int(open_dip.get("exit_open_ms", 0), 0) >= daily_fill_open_ms:
+                        dip_entry_ref = float(open_dip.get("entry_ref_price") or open_dip.get("entry_fill") or step_fill_price)
+                        handoff_ret_pct = ((step_fill_price / dip_entry_ref) - 1.0) * 100.0 if dip_entry_ref > 0 else 0.0
+                        promoted_dip = {
+                            "status": "PROMOTED_TO_TREND",
+                            "signal_candle_ms": open_dip.get("signal_candle_ms", 0),
+                            "entry_open_ms": open_dip.get("entry_open_ms", 0),
+                            "exit_open_ms": daily_fill_open_ms,
+                            "entry_time": open_dip.get("entry_time_utc", ""),
+                            "exit_time": datetime.fromtimestamp(daily_fill_open_ms / 1000.0, timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+                            "entry_price": float(open_dip.get("entry_fill", dip_entry_ref)),
+                            "entry_ref_price": dip_entry_ref,
+                            "exit_price": float(step_fill_price),
+                            "exit_ref_price": float(step_fill_price),
+                            "pnl": 0.0,
+                            "pnl_pct": handoff_ret_pct,
+                            "drop_pct_actual": open_dip.get("drop_pct_actual"),
+                            "vol_ratio": open_dip.get("vol_ratio"),
+                            "reason": "v3 추세 승계 (매도 없이 전환)",
+                            "exit_alert_sent": True,
+                        }
+                        state.setdefault("dip_trades", []).append(promoted_dip)
+                        if open_dip.get("funded_from_main_cash"):
+                            cur_qty += float(open_dip.get("qty", 0.0))
+                            state["btc_qty"] = cur_qty
+                            state["cost_basis"] = float(state.get("cost_basis", 0.0)) + float(open_dip.get("cost_basis", 0.0))
+                            state["position"] = "BTC"
+                            if not state.get("entry_time_utc"):
+                                state["entry_time_utc"] = datetime.now(timezone.utc).isoformat()
+                        if open_dip.get("cost_basis"):
+                            state["dip_cash"] = float(open_dip["cost_basis"])
+                        state["open_dip"] = None
                     eq_now = cash + cur_qty * step_fill_price
                     desired_val = eq_now * target_w
                     cur_val = cur_qty * step_fill_price
@@ -1062,34 +1132,6 @@ def evaluate_signal_and_step(config, state, manual_check=False, state_path=STATE
                         state["entry_price"] = (new_basis / (new_qty * (1.0 + fee_rate))) if new_qty > 0 else buy_fill
                         if prev_pos == "CASH":
                             state["entry_time_utc"] = datetime.now(timezone.utc).isoformat()
-                        promoted_dip = None
-                        daily_fill_open_ms = int(completed_candle["close_time_ms"]) + 1
-                        open_dip = state.get("open_dip")
-                        if prev_pos == "CASH" and isinstance(open_dip, dict) and _safe_int(open_dip.get("exit_open_ms", 0), 0) >= daily_fill_open_ms:
-                            dip_entry_ref = float(open_dip.get("entry_ref_price") or open_dip.get("entry_fill") or step_fill_price)
-                            handoff_ret_pct = ((step_fill_price / dip_entry_ref) - 1.0) * 100.0 if dip_entry_ref > 0 else 0.0
-                            promoted_dip = {
-                                "status": "PROMOTED_TO_TREND",
-                                "signal_candle_ms": open_dip.get("signal_candle_ms", 0),
-                                "entry_open_ms": open_dip.get("entry_open_ms", 0),
-                                "exit_open_ms": daily_fill_open_ms,
-                                "entry_time": open_dip.get("entry_time_utc", ""),
-                                "exit_time": datetime.fromtimestamp(daily_fill_open_ms / 1000.0, timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-                                "entry_price": float(open_dip.get("entry_fill", dip_entry_ref)),
-                                "entry_ref_price": dip_entry_ref,
-                                "exit_price": float(step_fill_price),
-                                "exit_ref_price": float(step_fill_price),
-                                "pnl": 0.0,
-                                "pnl_pct": handoff_ret_pct,
-                                "drop_pct_actual": open_dip.get("drop_pct_actual"),
-                                "vol_ratio": open_dip.get("vol_ratio"),
-                                "reason": "v3 추세 승계 (매도 없이 전환)",
-                                "exit_alert_sent": True,
-                            }
-                            state.setdefault("dip_trades", []).append(promoted_dip)
-                            if open_dip.get("cost_basis"):
-                                state["dip_cash"] = float(open_dip["cost_basis"])
-                            state["open_dip"] = None
                         rv_txt = f" · 20d변동성 {snap['realized_vol_20d']:.0f}%" if snap.get("realized_vol_20d") is not None else ""
                         trade_info = {
                             "action": "매수 (BUY)" if prev_pos == "CASH" else "비중확대 (REBAL BUY)",
@@ -1129,9 +1171,28 @@ def evaluate_signal_and_step(config, state, manual_check=False, state_path=STATE
                             "pnl": pnl,
                             "pnl_pct": pnl_pct,
                             "target_weight": target_w,
+                            "promoted_dip": promoted_dip,
                             "regime": snap["regime_label"],
                             "vol_ratio": snap["vol_ratio"],
                             "reason": f"목표 비중 {prev_w*100:.0f}% → {target_w*100:.0f}%{rv_txt}",
+                            "time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+                        }
+                    elif promoted_dip is not None and cur_qty > 0.0:
+                        state["position"] = "BTC"
+                        rem_basis = float(state.get("cost_basis", 0.0))
+                        state["entry_price"] = (rem_basis / (cur_qty * (1.0 + fee_rate))) if cur_qty > 0 else step_fill_price
+                        rv_txt = f" · 20d변동성 {snap['realized_vol_20d']:.0f}%" if snap.get("realized_vol_20d") is not None else ""
+                        trade_info = {
+                            "action": "매수 (BUY)",
+                            "price": step_fill_price,
+                            "reference_price": step_fill_price,
+                            "qty": cur_qty,
+                            "fee": 0.0,
+                            "target_weight": target_w,
+                            "promoted_dip": promoted_dip,
+                            "regime": snap["regime_label"],
+                            "vol_ratio": snap["vol_ratio"],
+                            "reason": f"단타 추세 승계 · 목표 비중 {target_w*100:.0f}%{rv_txt}",
                             "time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
                         }
                     if trade_info is not None:
@@ -1178,7 +1239,7 @@ def describe_position_action(state, snap, ref_price):
     """Return shared (badge, action_guide, cur_equity, total_ret, vol_mark) for briefings/status."""
     pos = state.get("position", "CASH")
     initial_seed = float(state.get("initial_seed", 10000.0))
-    cur_equity = float(state.get("cash", 0.0)) + float(state.get("btc_qty", 0.0)) * float(ref_price)
+    cur_equity = compute_account_equity(state, ref_price)
     total_ret = (cur_equity / initial_seed - 1.0) * 100.0 if initial_seed > 0 else 0.0
     sma = snap["active_sma"]
     sma_len = snap["active_sma_len"]
@@ -1212,7 +1273,7 @@ def format_trade_alert(config, state, trade, snap):
         header = "🟠 [비중 축소] 변동성·커널 리밸런싱"
     else:
         header = "🟢 [매수] BTC 진입 완료" if is_buy else "🔴 [매도] 전량 현금화"
-    cur_equity = float(state.get("cash", 0.0)) + float(state.get("btc_qty", 0.0)) * trade["price"]
+    cur_equity = compute_account_equity(state, trade["price"])
     initial_seed = float(state.get("initial_seed", 10000.0))
     total_ret = (cur_equity / initial_seed - 1.0) * 100.0 if initial_seed > 0 else 0.0
     promoted = trade.get("promoted_dip")
@@ -1630,10 +1691,18 @@ def _settle_due_dip_trade(config, state, state_path, cur_ms, closed_5m, forming_
         "vol_ratio": open_dip.get("vol_ratio"),
         "reason": f"{int(open_dip.get('hold_bars', 24))}봉({int(open_dip.get('hold_bars', 24)) * 5 / 60:g}h) 고정 시간청산",
         "exit_alert_sent": False,
+        "applied_to_main_cash": True,
     }
     state["dip_cash"] = net_cash
+    if open_dip.get("funded_from_main_cash"):
+        state["cash"] = _safe_float(state.get("cash", 0.0), 0.0) + net_cash
+    else:
+        state["cash"] = max(0.0, _safe_float(state.get("cash", 0.0), 0.0) + pnl)
     state["open_dip"] = None
     state.setdefault("dip_trades", []).append(record)
+    if state.get("oos_start_utc"):
+        exit_date_str = datetime.fromtimestamp(actual_exit_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
+        _record_oos_daily_point(state, exit_date_str, exit_ref_price)
     save_state(state, state_path=state_path)
 
     if token and chat_id:
@@ -1885,8 +1954,14 @@ def check_dip_alert(config, state, state_path=STATE_PATH, now_ms=None, candles_5
     slip_rate = _safe_float(config.get("slippage_rate", 0.0005), 0.0005)
     entry_fill = entry_ref_price * (1.0 + slip_rate)
     dip_seed = _safe_float(state.get("dip_initial_seed") or config.get("initial_seed_usdt", 10000.0), 10000.0)
-    dip_cash = _safe_float(state.get("dip_cash", dip_seed) if state.get("dip_cash") is not None else dip_seed, dip_seed)
-    dip_qty = dip_cash / (entry_fill * (1.0 + fee_rate)) if (entry_fill > 0 and dip_cash > 0) else 0.0
+    main_cash = _safe_float(state.get("cash", 0.0), 0.0)
+    if main_cash > 0.0:
+        dip_budget = main_cash
+        funded_from_main = True
+    else:
+        dip_budget = _safe_float(state.get("dip_cash", dip_seed) if state.get("dip_cash") is not None else dip_seed, dip_seed)
+        funded_from_main = False
+    dip_qty = dip_budget / (entry_fill * (1.0 + fee_rate)) if (entry_fill > 0 and dip_budget > 0) else 0.0
     entry_fee = dip_qty * entry_fill * fee_rate
     entry_utc = datetime.fromtimestamp(entry_open_ms / 1000.0, tz=timezone.utc)
     vr = snap["triggered_vol_ratio"]
@@ -1900,7 +1975,8 @@ def check_dip_alert(config, state, state_path=STATE_PATH, now_ms=None, candles_5
         "entry_live_price": float(live_price),
         "entry_fill": entry_fill,
         "qty": dip_qty,
-        "cost_basis": dip_cash,
+        "cost_basis": dip_budget,
+        "funded_from_main_cash": funded_from_main,
         "entry_fee": entry_fee,
         "drop_pct_actual": float(snap["triggered_ret_pct"]),
         "vol_ratio": float(vr) if vr is not None else None,
@@ -1909,6 +1985,8 @@ def check_dip_alert(config, state, state_path=STATE_PATH, now_ms=None, candles_5
     }
     if cur_ms < exit_open_ms:
         state["open_dip"] = new_open_dip
+        if funded_from_main:
+            state["cash"] = max(0.0, main_cash - dip_budget)
         save_state(state, state_path=state_path)
 
     msg = _format_dip_entry_alert(config, new_open_dip, cur_ms, live_price)
@@ -2083,7 +2161,7 @@ def get_current_status_text(config, state):
 
     pos = prev_pos
     initial_seed = _safe_float(state.get("initial_seed", 10000.0), 10000.0)
-    cur_equity = _safe_float(state.get("cash", 0.0), 0.0) + _safe_float(state.get("btc_qty", 0.0), 0.0) * current_price
+    cur_equity = compute_account_equity(state, current_price)
     total_ret = (cur_equity / initial_seed - 1.0) * 100.0 if initial_seed > 0 else 0.0
     vol_ok_txt = "✅충족" if snap["vol_ok"] else "미달"
     tw_pct = _safe_float(state.get("target_weight", 1.0 if pos == "BTC" else 0.0), 1.0 if pos == "BTC" else 0.0) * 100.0
@@ -2134,12 +2212,14 @@ def get_current_status_text(config, state):
 
 
 def _record_oos_daily_point(state, date_str, btc_price):
-    """Record daily unseen live-OOS equity snapshot for Model C paper account."""
+    """Record daily unseen live-OOS equity snapshot for Model C/v3 unified paper account."""
     p = _safe_float(btc_price, 0.0)
     if p <= 0.0 or not date_str:
         return
     pos = state.get("position", "CASH")
-    cur_eq = _safe_float(state.get("cash", 0.0), 0.0) + _safe_float(state.get("btc_qty", 0.0), 0.0) * p
+    if pos == "CASH" and isinstance(state.get("open_dip"), dict):
+        pos = "DIP_BTC"
+    cur_eq = compute_account_equity(state, p)
     if not state.get("oos_start_utc"):
         state["oos_start_utc"] = f"{date_str}T00:00:00Z"
     if _safe_float(state.get("oos_start_btc_price", 0.0), 0.0) <= 0.0:
@@ -2169,9 +2249,7 @@ def compute_live_oos_scorecard(config, state, current_btc_price=None):
         (state.get("oos_equity_history") or [{}])[-1].get("btc_price") if state.get("oos_equity_history") else None,
         state.get("oos_start_btc_price"),
     )
-    cash_now = _safe_float(state.get("cash", seed if pos == "CASH" else 0.0), seed if pos == "CASH" else 0.0)
-    btc_now = _safe_float(state.get("btc_qty", 0.0), 0.0)
-    cur_eq = (cash_now + btc_now * cur_p) if (cur_p > 0 or pos == "CASH") else (cash_now + _safe_float(state.get("cost_basis", seed), seed))
+    cur_eq = compute_account_equity(state, cur_p if cur_p > 0 else None)
     model_c_ret = ((cur_eq / seed) - 1.0) * 100.0 if seed > 0 else 0.0
 
     hist = state.get("oos_equity_history") if isinstance(state.get("oos_equity_history"), list) else []
@@ -2186,10 +2264,12 @@ def compute_live_oos_scorecard(config, state, current_btc_price=None):
             mdd = max(mdd, (peak - v) / peak)
 
     trades = [t for t in (state.get("trades") or []) if isinstance(t, dict)]
-    closed_trades = [t for t in trades if "매도" in str(t.get("action", "")) or "SELL" in str(t.get("action", "")).upper()]
-    wins = sum(1 for t in closed_trades if _safe_float(t.get("pnl", 0.0), 0.0) > 0.0)
-    losses = len(closed_trades) - wins
-    wr = (wins / float(len(closed_trades)) * 100.0) if closed_trades else 0.0
+    closed_trend = [t for t in trades if "매도" in str(t.get("action", "")) or "SELL" in str(t.get("action", "")).upper()]
+    dip_summary = summarize_dip_ledger(config, state)
+    closed_count = len(closed_trend) + int(dip_summary["closed_count"])
+    wins = sum(1 for t in closed_trend if _safe_float(t.get("pnl", 0.0), 0.0) > 0.0) + int(dip_summary["wins"])
+    losses = closed_count - wins
+    wr = (wins / float(closed_count) * 100.0) if closed_count else 0.0
 
     start_utc = str(state.get("oos_start_utc") or "")
     if not start_utc:
@@ -2211,11 +2291,10 @@ def compute_live_oos_scorecard(config, state, current_btc_price=None):
     )
     btc_bh_ret = ((cur_p / start_btc) - 1.0) * 100.0 if (start_btc > 0 and cur_p > 0) else 0.0
     alpha_pct = model_c_ret - btc_bh_ret
-    dip_summary = summarize_dip_ledger(config, state)
     sample_status = (
-        f"초기 미관측 OOS 관측 중 ({len(closed_trades)}/10거래 · 통계 판단 전)"
-        if len(closed_trades) < 10 else
-        f"실시간 미관측 OOS 누적 중 ({len(closed_trades)}거래)"
+        f"초기 미관측 OOS 관측 중 ({closed_count}/10거래 · 통계 판단 전)"
+        if closed_count < 10 else
+        f"실시간 미관측 OOS 누적 중 ({closed_count}거래)"
     )
 
     return {
@@ -2227,7 +2306,8 @@ def compute_live_oos_scorecard(config, state, current_btc_price=None):
         "current_equity": round(cur_eq, 2),
         "model_c_return_pct": round(model_c_ret, 2),
         "model_c_mdd_pct": round(mdd * 100.0, 2),
-        "closed_trades": len(closed_trades),
+        "closed_trades": closed_count,
+        "trend_closed_trades": len(closed_trend),
         "wins": wins,
         "losses": losses,
         "win_rate_pct": round(wr, 1),
@@ -2244,18 +2324,24 @@ def get_oos_status_text(config, state, current_btc_price=None):
     """Render true unseen live-OOS scorecard for Telegram /oos command."""
     live_p = _pick_positive_price(current_btc_price, fetch_binance_ticker_price() if current_btc_price is None else None)
     sc = compute_live_oos_scorecard(config, state, current_btc_price=live_p if live_p > 0 else None)
-    pos_txt = "BTC 100% 보유" if sc["position"] == "BTC" else "USDT 현금 대기"
+    if sc["position"] == "BTC":
+        pos_txt = "BTC 보유 중"
+    elif isinstance(state.get("open_dip"), dict):
+        pos_txt = "단타 BTC 보유 중"
+    else:
+        pos_txt = "USDT 현금 대기"
     btc_line = (
         f"<b>{sc['btc_bh_return_pct']:+.2f}%</b> (${sc['btc_start_price']:,.0f} → ${sc['btc_current_price']:,.0f})"
         if (sc["btc_start_price"] and sc["btc_current_price"]) else "기준가 대기 중"
     )
     dip = sc["dip_summary"]
+    hold_h = max(1, _safe_int(config.get("dip_alert_hold_bars", 24), 24)) * 5 / 60.0
     return f"""<b>🧪 [실시간 미관측 OOS 점수판]</b>
 • <b>추적 시작:</b> {sc['oos_start_utc'][:10]} ({sc['days_elapsed']:.0f}일 경과 · {pos_txt})
-• <b>모델 C 실전 모의:</b> <b>{sc['model_c_return_pct']:+.2f}%</b> (${sc['current_equity']:,.0f} · MDD -{sc['model_c_mdd_pct']:.2f}%)
+• <b>통합 모의잔고:</b> <b>{sc['model_c_return_pct']:+.2f}%</b> (${sc['current_equity']:,.0f} · MDD -{sc['model_c_mdd_pct']:.2f}%)
 • <b>동일기간 BTC 보유:</b> {btc_line} (알파 <b>{sc['alpha_vs_bh_pct']:+.2f}%p</b>)
-• <b>완료 거래:</b> {sc['closed_trades']}전 {sc['wins']}승 {sc['losses']}패 (승률 {sc['win_rate_pct']:.1f}%)
-• <b>2h 단타 참고:</b> {dip['closed_count']}전 {dip['wins']}승 {dip['losses']}패 ({dip['total_ret_pct']:+.2f}%)
+• <b>통합 완료 거래:</b> {sc['closed_trades']}전 {sc['wins']}승 {sc['losses']}패 (승률 {sc['win_rate_pct']:.1f}%)
+• <b>{hold_h:g}h 단타 내역:</b> {dip['closed_count']}전 {dip['wins']}승 {dip['losses']}패 ({dip['total_ret_pct']:+.2f}%)
 • <b>신뢰도 상태:</b> {sc['sample_status']}"""
 
 
