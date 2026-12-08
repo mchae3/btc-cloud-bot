@@ -2,9 +2,11 @@
 BTC Quant Lab — TFSA Multi-ETF Low-Frequency Engine (Pure Python 3.9)
 =====================================================================
 Implements QIS-7 validated TFSA zero-commission US 3x ETF + Gold + SGOV sleeves:
-  1. growth   (M3_DynCap60_STG_FBV60 — Battle B Champion v2):
+  1. growth   (H5_DXY40_M60 — Battle H Grand Champion v3):
      {SOXL, TQQQ, GLD} active-sleeve dynamic reallocation (cap 60% per asset), SMA40 2d + FBVol60 + SGOV
-     -> 11Y CAGR 33.9% | MDD 30.1% (-9.6%p) | Sh 1.09 | Cal 1.13 | Val +88.3% | OOS +128.3% (Sh 1.49) | Harsh +26.1%/yr
+     + Macro Dollar Liquidity Filter: when DXY (DX-Y.NYB) > SMA40, scale 3x equity (SOXL/TQQQ) by 0.60 (keep GLD untouched)
+     -> 16/16 plateau pass | 11Y CAGR 33.2% | MDD 24.0% (-6.1%p) | Sh 1.25 | Cal 1.38 | Val +97.6% | OOS +142.8% (MDD 13.6%, Sh 1.88)
+     -> Graceful fallback to v2 (100% scale) if DX-Y.NYB fetch is unavailable
   2. balanced (EW_SOXL_TQQQ_GLD_FBV60) : 1/3 SOXL + 1/3 TQQQ + 1/3 GLD, SMA40 2d + FBVol60 + SGOV
      -> 11Y CAGR 28.6% | MDD 25.7% | Sh 1.13 | Val +69.9% | OOS +108.7% (MDD 14.1%, Sh 1.54)
   3. rotation (A3_Top2_B2060_FBV60)    : Top-2 of {SOXL,TQQQ,UPRO,GLD} by Blend(20d,60d) + FBVol60
@@ -31,6 +33,9 @@ ET_TZ = ZoneInfo("America/New_York")
 TORONTO_TZ = ZoneInfo("America/Toronto")
 
 TFSA_SYMBOLS = ("SOXL", "TQQQ", "UPRO", "GLD")
+DXY_SYMBOL = "DX-Y.NYB"
+DXY_SMA_LEN = 40
+DXY_EQUITY_MULT = 0.60
 ANN_FACTOR = 252.0
 DEFAULT_VOL_TARGET = 60.0
 DEFAULT_DEADBAND_PCT = 15.0
@@ -323,6 +328,45 @@ def _pack_profile(profile_id, name, desc, stats_note, prev_w, cur_w, seed_usd, d
     }
 
 
+def _align_causal_close_series(bars, target_dates, as_of_date=None):
+    """Strictly causal forward-fill alignment of an external daily bar series onto target_dates."""
+    n = len(target_dates)
+    if not bars:
+        return [None] * n
+    filtered = [
+        (b["date"], float(b["close"]))
+        for b in bars
+        if (as_of_date is None or b["date"] < as_of_date)
+        and b.get("close") is not None
+        and math.isfinite(float(b["close"]))
+        and float(b["close"]) > 0
+    ]
+    filtered.sort(key=lambda x: x[0])
+    out = []
+    p = 0
+    last_v = None
+    nf = len(filtered)
+    for d in target_dates:
+        while p < nf and filtered[p][0] <= d:
+            last_v = filtered[p][1]
+            p += 1
+        out.append(last_v)
+    return out
+
+
+def _compute_simple_sma(values, length):
+    n = len(values)
+    L = int(length)
+    out = [None] * n
+    if L <= 0:
+        return out
+    for i in range(L - 1, n):
+        w = values[i - L + 1 : i + 1]
+        if all(x is not None and x > 0 for x in w):
+            out[i] = sum(w) / float(L)
+    return out
+
+
 def compute_tfsa_portfolio_from_bars(
     bars_by_sym,
     live_prices=None,
@@ -331,12 +375,18 @@ def compute_tfsa_portfolio_from_bars(
     vol_target=DEFAULT_VOL_TARGET,
     deadband_pct=DEFAULT_DEADBAND_PCT,
     market_state="CLOSED",
+    dxy_bars=None,
+    dxy_live_price=None,
+    dxy_sma_len=DXY_SMA_LEN,
+    dxy_equity_mult=DXY_EQUITY_MULT,
 ):
     """
     Pure deterministic causal computation from daily bars (and optional live provisional prices).
     - bars_by_sym: dict[sym -> list of {'date','open','high','low','close'}]
     - as_of_date: YYYY-MM-DD (ET). Bars with date < as_of_date are treated as closed canonical days;
                   if live_prices is supplied, a provisional bar at as_of_date is appended for live 15:50 ET preview.
+    - dxy_bars: optional DX-Y.NYB daily bars for Battle H v3 macro liquidity filter (DXY > SMA40 -> 3x equity * 0.60).
+                Gracefully falls back to 1.0x (v2 behavior) if omitted or unavailable.
     """
     seed = max(1.0, float(seed_usd))
     for sym in TFSA_SYMBOLS:
@@ -361,6 +411,9 @@ def compute_tfsa_portfolio_from_bars(
             arr.append(v if (v is not None and v > 0) else last_v)
         aligned_close[sym] = arr
 
+    raw_dxy_bars = dxy_bars if dxy_bars is not None else bars_by_sym.get(DXY_SYMBOL)
+    dxy_aligned = _align_causal_close_series(raw_dxy_bars, dates, as_of_date=as_of_date)
+
     is_provisional = False
     if live_prices and as_of_date:
         valid_live = all(
@@ -372,9 +425,15 @@ def compute_tfsa_portfolio_from_bars(
             dates = dates + [as_of_date]
             for sym in TFSA_SYMBOLS:
                 aligned_close[sym] = aligned_close[sym] + [float(live_prices[sym])]
+            dxy_live = dxy_live_price if dxy_live_price is not None else live_prices.get(DXY_SYMBOL)
+            if dxy_live is not None and math.isfinite(float(dxy_live)) and float(dxy_live) > 0:
+                dxy_aligned = dxy_aligned + [float(dxy_live)]
+            else:
+                dxy_aligned = dxy_aligned + [dxy_aligned[-1] if dxy_aligned else None]
 
     n = len(dates)
     feats = {s: _compute_series_features(aligned_close[s]) for s in TFSA_SYMBOLS}
+    dxy_sma = _compute_simple_sma(dxy_aligned, dxy_sma_len)
     trends = {}
     belows = {}
     for s in TFSA_SYMBOLS:
@@ -385,14 +444,26 @@ def compute_tfsa_portfolio_from_bars(
     # Compute full causal histories for all 3 profiles
     dyn_growth_hist = []
     ew_bal_hist = []
+    dxy_mult_val = float(dxy_equity_mult)
     for i in range(n):
-        # Battle B Champion v2 (M3_DynCap60_STG_FBV60): active uptrends in {SOXL, TQQQ, GLD} share cash up to 60% cap
+        # Battle H Grand Champion v3 (H5_DXY40_M60):
+        # Active uptrends in {SOXL, TQQQ, GLD} share cash up to 60% cap * FBVol60.
+        # When DXY > SMA40 (USD liquidity tightening), scale 3x equity (SOXL/TQQQ) by 0.60; keep GLD untouched.
+        dxy_tight = bool(
+            dxy_aligned[i] is not None
+            and dxy_sma[i] is not None
+            and dxy_sma[i] > 0
+            and dxy_aligned[i] > dxy_sma[i]
+        )
+        eq_mult = dxy_mult_val if dxy_tight else 1.0
         active_stg = [s for s in ("SOXL", "TQQQ", "GLD") if i >= 60 and trends[s][i]]
         wg = {}
         if active_stg:
             raw_slot = min(0.60, 1.0 / float(len(active_stg)))
             for s in active_stg:
-                wg[s] = raw_slot * _fbvol_scale(feats[s]["rv5"][i], feats[s]["rv20"][i], vol_target)
+                sc = _fbvol_scale(feats[s]["rv5"][i], feats[s]["rv20"][i], vol_target)
+                m = eq_mult if s in ("SOXL", "TQQQ") else 1.0
+                wg[s] = raw_slot * sc * m
         dyn_growth_hist.append(wg)
 
         wb = {}
@@ -448,12 +519,40 @@ def compute_tfsa_portfolio_from_bars(
             "blendMomPct": round(blend_m, 1) if blend_m is not None else None,
         })
 
+    dxy_cur = dxy_aligned[idx_cur]
+    dxy_prev = dxy_aligned[idx_prev]
+    dxy_s_cur = dxy_sma[idx_cur]
+    dxy_avail = (dxy_cur is not None and dxy_s_cur is not None and dxy_s_cur > 0)
+    dxy_tight_cur = bool(dxy_avail and dxy_cur > dxy_s_cur)
+    dxy_dist = ((dxy_cur / dxy_s_cur) - 1.0) * 100.0 if dxy_avail else None
+    dxy_chg = ((dxy_cur / dxy_prev) - 1.0) * 100.0 if (dxy_cur and dxy_prev and dxy_prev > 0) else 0.0
+    dxy_scale_pct = round((dxy_mult_val if dxy_tight_cur else 1.0) * 100.0, 1)
+    if dxy_tight_cur:
+        dxy_label = f"⚠️ 강달러 긴축 (3x주식 {int(round(dxy_mult_val * 100))}% 축소 · GLD 유지)"
+    elif dxy_avail:
+        dxy_label = "🟢 달러 완화/중립 (3x주식 100% 정상)"
+    else:
+        dxy_label = "⚪ DXY 미수신 (v2 폴백 100%)"
+
+    macro_filter = {
+        "available": dxy_avail,
+        "symbol": DXY_SYMBOL,
+        "smaLen": int(dxy_sma_len),
+        "price": round(dxy_cur, 2) if dxy_cur is not None else None,
+        "changePct": round(dxy_chg, 2) if dxy_cur is not None else None,
+        "sma": round(dxy_s_cur, 2) if dxy_s_cur is not None else None,
+        "distSmaPct": round(dxy_dist, 2) if dxy_dist is not None else None,
+        "isTightening": dxy_tight_cur,
+        "equityScalePct": dxy_scale_pct,
+        "label": dxy_label,
+    }
+
     profiles = {
         "growth": _pack_profile(
             "growth",
-            "👑 동적 성장 v2 (SOXL·TQQQ·GLD 60%캡)",
-            "SOXL·TQQQ·GLD 중 상승 추세 자산에 유휴현금 동적 배분(최대 60%캡) · FBVol60 · 잔여 SGOV",
-            "Battle B 우승: 11년 CAGR 33.9% · MDD 30.1%(-9.6%p) · Sh 1.09 · OOS +128.3%(Sh 1.49)",
+            "👑 동적 성장 v3 (STG 60%캡 · DXY40 필터)",
+            "SOXL·TQQQ·GLD 추세 동적배분(60%캡) · DXY>40일선 시 3x주식 60% 축소(GLD 유지) · FBVol60 · SGOV",
+            "Battle H 우승(16/16 고원): 11년 CAGR 33.2% · MDD 24.0%(-6.1%p) · Sh 1.25 · OOS +142.8%(MDD 13.6%, Sh 1.88)",
             dyn_growth_hist[idx_prev],
             dyn_growth_hist[idx_cur],
             seed,
@@ -491,14 +590,15 @@ def compute_tfsa_portfolio_from_bars(
         "volTargetPct": float(vol_target),
         "deadbandPct": float(deadband_pct),
         "defaultProfile": "growth",
+        "macroFilter": macro_filter,
         "assets": assets_summary,
         "profiles": profiles,
-        "auditNote": "QIS-7 11년(16~26) 검증 · TFSA 비과세·수수료 0% · 익일 시가 체결 · 15% 데드밴드 적용",
+        "auditNote": "QIS-7 11년(16~26) 검증 · TFSA 비과세·수수료 0% · 익일 시가 체결 · 15% 데드밴드 · DXY40 유동성 필터",
     }
 
 
 def get_tfsa_live_snapshot(seed_usd=1000.0, now_s=None):
-    """Fetch live + historical Yahoo daily data for SOXL/TQQQ/UPRO/GLD and compute TFSA portfolio allocations."""
+    """Fetch live + historical Yahoo daily data for SOXL/TQQQ/UPRO/GLD (+ optional DX-Y.NYB) and compute TFSA portfolio allocations."""
     now_t = time.time() if now_s is None else float(now_s)
     today_et = datetime.fromtimestamp(int(now_t), tz=ET_TZ).strftime("%Y-%m-%d")
     bars_by_sym = {}
@@ -511,6 +611,14 @@ def get_tfsa_live_snapshot(seed_usd=1000.0, now_s=None):
             live_prices[sym] = live_px
             if sym == "SOXL":
                 market_state = mstate
+        # Fetch DX-Y.NYB macro dollar index independently with graceful fallback (never fail snapshot if DXY errors)
+        dxy_bars = None
+        dxy_live_px = None
+        try:
+            dxy_bars, dxy_live_px, _ = fetch_yahoo_etf_daily(DXY_SYMBOL, range_str="2y", ttl_sec=60.0, now_s=now_t)
+        except Exception:
+            dxy_bars = None
+            dxy_live_px = None
         # Include provisional live bar only when today_et is a weekday and latest bar or market is active
         dt_et = datetime.fromtimestamp(int(now_t), tz=ET_TZ)
         use_live = (dt_et.weekday() < 5) and (market_state in ("REGULAR", "POST", "POSTPOST", "PRE", "PREPRE") or dt_et.hour >= 9)
@@ -520,6 +628,8 @@ def get_tfsa_live_snapshot(seed_usd=1000.0, now_s=None):
             as_of_date=today_et if use_live else None,
             seed_usd=seed_usd,
             market_state=market_state,
+            dxy_bars=dxy_bars,
+            dxy_live_price=dxy_live_px if use_live else None,
         )
     except Exception as exc:
         return {"available": False, "error": str(exc)}
@@ -542,8 +652,13 @@ def format_tfsa_morning_line(snapshot=None):
         return ""
     gr = snap["profiles"]["growth"]
     bal = snap["profiles"]["balanced"]
+    mf = snap.get("macroFilter") or {}
+    if mf.get("available"):
+        dxy_tag = f"DXY긴축{int(round(mf.get('equityScalePct', 60)))}%" if mf.get("isTightening") else "DXY정상"
+    else:
+        dxy_tag = "v2폴백"
     return (
-        f"\n• <b>🏦 TFSA 동적성장v2(STG60%캡):</b> {_alloc_line_str(gr)} ({gr['action']['code']})"
+        f"\n• <b>🏦 TFSA 동적성장v3({dxy_tag}):</b> {_alloc_line_str(gr)} ({gr['action']['code']})"
         f"\n• <b>🛡️ TFSA 초안정(+GLD 3분할):</b> {_alloc_line_str(bal)}"
     )
 
@@ -560,6 +675,14 @@ def format_tfsa_telegram_report(snapshot=None, seed_usd=1000.0, header_tag="🏦
     gr = snap["profiles"]["growth"]
     bal = snap["profiles"]["balanced"]
     rot = snap["profiles"]["rotation"]
+    mf = snap.get("macroFilter") or {}
+    if mf.get("available") and mf.get("price") is not None and mf.get("sma") is not None:
+        macro_line = (
+            f"💵 <b>달러 유동성(DXY):</b> {mf['price']:.2f} vs 40일선 {mf['sma']:.2f} "
+            f"({mf['distSmaPct']:+.1f}%) — {mf['label']}\n\n"
+        )
+    else:
+        macro_line = f"💵 <b>달러 유동성(DXY):</b> {mf.get('label', '⚪ DXY 미수신 (v2 폴백 100%)')}\n\n"
 
     asset_lines = []
     for a in snap["assets"]:
@@ -581,6 +704,7 @@ def format_tfsa_telegram_report(snapshot=None, seed_usd=1000.0, header_tag="🏦
     return (
         f"<b>{header_tag} ({now_tor.strftime('%m/%d %H:%M %Z')})</b>\n"
         f"<i>기준: {mode_tag} · 시드 ${snap['seedUsd']:,.0f} · 15% 데드밴드</i>\n\n"
+        f"{macro_line}"
         f"<b>1️⃣ {gr['name']}</b> — {gr['action']['label']}\n"
         f"→ {_alloc_line_str(gr)}{change_note}\n\n"
         f"<b>2️⃣ {bal['name']}</b> — {bal['action']['label']}\n"
