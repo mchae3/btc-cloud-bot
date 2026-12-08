@@ -1,10 +1,11 @@
 name: BTC Quant Lab Cloud Monitor
 
 on:
-  schedule:
-    # Run every 5 minutes (aligned with 5m candle closes; unlimited free minutes on public repo)
-    - cron: '*/5 * * * *'
-  workflow_dispatch: # Allows manual trigger anytime from GitHub Web
+  # Paused after 2026-12-08 cutover to GCP e2-small 24/7 Autonomous Master (btc-quant-vm, us-east1-b).
+  # Uncomment schedule below if you ever want GitHub Actions cron backup re-enabled.
+  # schedule:
+  #   - cron: '*/5 * * * *'
+  workflow_dispatch: # Allows manual trigger anytime from GitHub Web (emergency backup)
     inputs:
       notify_status:
         description: 'Send 5m candle close status report to Telegram'
