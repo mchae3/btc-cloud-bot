@@ -58,12 +58,13 @@ DEFAULT_CONFIG = {
     "dip_alert_drop_pct": 4.5,    # 급락 기준 % (v2/v3: 10.0)
     "dip_alert_vol_mult": 2.5,    # 직전 14일 평균 대비 투매 거래량 배수 필터 (1.0=미사용, v2/v3: 1.5)
     "dip_alert_hold_bars": 24,    # 보유 봉 수 (v2/v3: 288 = 24시간)
-    "dip_alert_cooldown_sec": 7200  # 급락 알림 중복 방지 쿨다운 (v2/v3: 86400 = 24시간)
+    "dip_alert_cooldown_sec": 7200,  # 급락 알림 중복 방지 쿨다운 (v2/v3: 86400 = 24시간)
+    "dip_max_weight": 1.0         # 유휴현금 대비 단타 투입 비중 상한 (1.0=100% 기본 하위호환, v3=0.50 권장)
 }
 
 STRATEGY_PRESETS = {
     "v3": {
-        "label": "👑 v3 메인 추천 (듀얼커널 SMA40+Donch40 · Vol75% · 2일확인 + 24h -10% · 1.5x · 약세전용)",
+        "label": "👑 v3 메인 추천 (듀얼커널 SMA40+Donch40 · Vol75% · 2일확인 + 24h -10% · 1.5x · 단타50%캡 · 약세전용)",
         "trend_kernel": "sma_donchian",
         "vol_target_pct": 75.0,
         "vol_lookback": 20,
@@ -75,9 +76,10 @@ STRATEGY_PRESETS = {
         "dip_alert_vol_mult": 1.5,
         "dip_alert_hold_bars": 288,
         "dip_alert_cooldown_sec": 86400,
+        "dip_max_weight": 0.5,
     },
     "v3_airbag": {
-        "label": "🛡️ v3 에어백 (모델C SMA40 · Vol75% · 2일확인 + 24h -10% · 1.5x · 약세전용)",
+        "label": "🛡️ v3 에어백 (모델C SMA40 · Vol75% · 2일확인 + 24h -10% · 1.5x · 단타50%캡 · 약세전용)",
         "trend_kernel": "sma",
         "vol_target_pct": 75.0,
         "vol_lookback": 20,
@@ -89,6 +91,7 @@ STRATEGY_PRESETS = {
         "dip_alert_vol_mult": 1.5,
         "dip_alert_hold_bars": 288,
         "dip_alert_cooldown_sec": 86400,
+        "dip_max_weight": 0.5,
     },
     "v2": {
         "label": "🚀 v2 메인 추천 (고정100% · 모델C 2일확인 + 24h -10% · 1.5x · 24h · 약세전용)",
@@ -101,6 +104,7 @@ STRATEGY_PRESETS = {
         "dip_alert_vol_mult": 1.5,
         "dip_alert_hold_bars": 288,
         "dip_alert_cooldown_sec": 86400,
+        "dip_max_weight": 1.0,
     },
     "v2_2h": {
         "label": "⚡ v2 고수익 2h (모델C 2일확인 + 2h -4.5% · 2.5x · 2h · 약세전용)",
@@ -113,6 +117,7 @@ STRATEGY_PRESETS = {
         "dip_alert_vol_mult": 2.5,
         "dip_alert_hold_bars": 24,
         "dip_alert_cooldown_sec": 7200,
+        "dip_max_weight": 1.0,
     },
     "v1": {
         "label": "📌 v1 기존 원본 (모델C 1일즉시 + 2h -4.5% · 2.5x · 2h · 전체)",
@@ -125,6 +130,7 @@ STRATEGY_PRESETS = {
         "dip_alert_vol_mult": 2.5,
         "dip_alert_hold_bars": 24,
         "dip_alert_cooldown_sec": 7200,
+        "dip_max_weight": 1.0,
     },
 }
 
@@ -844,6 +850,8 @@ def _strategy_display_name(config, snap=None):
     tk = str(config.get("trend_kernel", "sma") or "sma").strip().lower()
     vt = _safe_float(config.get("vol_target_pct", 0.0), 0.0)
     vol_tag = f" · Vol{vt:g}%" if vt > 0.0 else ""
+    dip_w = max(0.0, min(1.0, _safe_float(config.get("dip_max_weight", 1.0), 1.0)))
+    dip_cap_tag = f" · 단타{dip_w * 100:g}%캡" if 0.0 < dip_w < 0.999 else (" · 단타OFF" if dip_w <= 0.0 else "")
     if strategy in ("daily_sma40_hybrid", "daily_sma40_volume_c", "daily_sma_hybrid", "model_c"):
         b_sma = config.get("bull_sma_len", 40)
         r_sma = config.get("bear_sma_len", 40)
@@ -853,8 +861,8 @@ def _strategy_display_name(config, snap=None):
         s_m = config.get("bear_vol_mult", 1.8)
         s_l = config.get("bear_vol_ma", 5)
         if tk == "sma_donchian":
-            return f"👑 v3 듀얼커널 (SMA+Donch {b_sma}일 · {reg}일 체제 · 불 {b_m}x/{b_l}일 · 약세 {s_m}x/{s_l}일{vol_tag}{ecd_tag})"
-        return f"👑 모델 C ({b_sma}/{r_sma}일선 · {reg}일 체제전환 · 불 {b_m}x/{b_l}일 · 약세 {s_m}x/{s_l}일{vol_tag}{ecd_tag})"
+            return f"👑 v3 듀얼커널 (SMA+Donch {b_sma}일 · {reg}일 체제 · 불 {b_m}x/{b_l}일 · 약세 {s_m}x/{s_l}일{vol_tag}{ecd_tag}{dip_cap_tag})"
+        return f"👑 모델 C ({b_sma}/{r_sma}일선 · {reg}일 체제전환 · 불 {b_m}x/{b_l}일 · 약세 {s_m}x/{s_l}일{vol_tag}{ecd_tag}{dip_cap_tag})"
     sma = config.get("strategy_sma", 44)
     vm = config.get("volume_multiplier", 1.2)
     vl = config.get("volume_ma_len", 20)
@@ -1593,9 +1601,11 @@ def _format_dip_entry_alert(config, open_dip, cur_ms, live_price):
     vol_crit = f"·{vol_mult:g}x" if vol_mult > 1.0 else ""
     lag_tag = f" ({lag_min}분 경과)" if lag_min >= 5 else ""
     ret_pct = _safe_float(open_dip.get("drop_pct_actual", 0.0), 0.0)
+    dip_w = max(0.0, min(1.0, _safe_float(open_dip.get("dip_max_weight", config.get("dip_max_weight", 1.0)), 1.0)))
+    weight_note = f" · 비중 {dip_w * 100:g}%" if dip_w < 0.999 else ""
     price_disp = _pick_positive_price(live_price, open_dip.get("entry_live_price"), open_dip.get("entry_ref_price"))
     return f"""<b>🟢 [매수 · {hold_hours:g}h 단타] 급락 반등 타점{lag_tag}</b>
-• <b>행동:</b> <b>BTC 단타 매수</b> (현금대기 전용 · {hold_hours:g}h 후 매도)
+• <b>행동:</b> <b>BTC 단타 매수</b> (현금대기 전용{weight_note} · {hold_hours:g}h 후 매도)
 • <b>현재가:</b> <b>${price_disp:,.2f}</b> (급락 <b>{ret_pct:+.2f}%</b>{vol_note})
 • <b>기준/청산:</b> {lb_hours:g}h -{drop_pct:g}%{vol_crit} · 예정 <b>{exit_tor.strftime('%H:%M %Z')}</b> ({exit_utc.strftime('%H:%M UTC')})"""
 
@@ -1689,11 +1699,14 @@ def _settle_due_dip_trade(config, state, state_path, cur_ms, closed_5m, forming_
         "pnl_pct": pnl_pct,
         "drop_pct_actual": open_dip.get("drop_pct_actual"),
         "vol_ratio": open_dip.get("vol_ratio"),
+        "dip_max_weight": _safe_float(open_dip.get("dip_max_weight", 1.0), 1.0),
         "reason": f"{int(open_dip.get('hold_bars', 24))}봉({int(open_dip.get('hold_bars', 24)) * 5 / 60:g}h) 고정 시간청산",
         "exit_alert_sent": False,
         "applied_to_main_cash": True,
     }
-    state["dip_cash"] = net_cash
+    dip_seed = _safe_float(state.get("dip_initial_seed") or config.get("initial_seed_usdt", 10000.0), 10000.0)
+    prev_dip_cash = _safe_float(state.get("dip_cash", dip_seed) if state.get("dip_cash") is not None else dip_seed, dip_seed)
+    state["dip_cash"] = max(0.0, prev_dip_cash + pnl)
     if open_dip.get("funded_from_main_cash"):
         state["cash"] = _safe_float(state.get("cash", 0.0), 0.0) + net_cash
     else:
@@ -1952,14 +1965,23 @@ def check_dip_alert(config, state, state_path=STATE_PATH, now_ms=None, candles_5
 
     fee_rate = _safe_float(config.get("fee_rate", 0.0015), 0.0015)
     slip_rate = _safe_float(config.get("slippage_rate", 0.0005), 0.0005)
+    dip_max_w = max(0.0, min(1.0, _safe_float(config.get("dip_max_weight", 1.0), 1.0)))
+    if dip_max_w <= 0.0:
+        return {
+            "checked": True,
+            "alert_sent": False,
+            "skipped_reason": "dip_weight_zero",
+            "exit_settled": settled is not None,
+            "exit_retried": exit_retried,
+        }
     entry_fill = entry_ref_price * (1.0 + slip_rate)
     dip_seed = _safe_float(state.get("dip_initial_seed") or config.get("initial_seed_usdt", 10000.0), 10000.0)
     main_cash = _safe_float(state.get("cash", 0.0), 0.0)
     if main_cash > 0.0:
-        dip_budget = main_cash
+        dip_budget = main_cash * dip_max_w
         funded_from_main = True
     else:
-        dip_budget = _safe_float(state.get("dip_cash", dip_seed) if state.get("dip_cash") is not None else dip_seed, dip_seed)
+        dip_budget = _safe_float(state.get("dip_cash", dip_seed) if state.get("dip_cash") is not None else dip_seed, dip_seed) * dip_max_w
         funded_from_main = False
     dip_qty = dip_budget / (entry_fill * (1.0 + fee_rate)) if (entry_fill > 0 and dip_budget > 0) else 0.0
     entry_fee = dip_qty * entry_fill * fee_rate
@@ -1976,6 +1998,7 @@ def check_dip_alert(config, state, state_path=STATE_PATH, now_ms=None, candles_5
         "entry_fill": entry_fill,
         "qty": dip_qty,
         "cost_basis": dip_budget,
+        "dip_max_weight": dip_max_w,
         "funded_from_main_cash": funded_from_main,
         "entry_fee": entry_fee,
         "drop_pct_actual": float(snap["triggered_ret_pct"]),
@@ -2169,14 +2192,18 @@ def get_current_status_text(config, state):
     dip_lb_h = max(1, _safe_int(config.get("dip_alert_lookback_bars", 24), 24)) * 5 / 60.0
     dip_drop = _safe_float(config.get("dip_alert_drop_pct", 4.5), 4.5)
     dip_vm = _safe_float(config.get("dip_alert_vol_mult", 2.5), 2.5)
-    dip_spec = f"{dip_lb_h:g}h -{dip_drop:g}% · {dip_vm:g}x" if dip_vm > 1.0 else f"{dip_lb_h:g}h -{dip_drop:g}%"
+    dip_w_cfg = max(0.0, min(1.0, _safe_float(config.get("dip_max_weight", 1.0), 1.0)))
+    dip_cap_s = f" · {dip_w_cfg * 100:g}%캡" if 0.0 < dip_w_cfg < 0.999 else (" · OFF" if dip_w_cfg <= 0.0 else "")
+    dip_spec = (f"{dip_lb_h:g}h -{dip_drop:g}% · {dip_vm:g}x" if dip_vm > 1.0 else f"{dip_lb_h:g}h -{dip_drop:g}%") + dip_cap_s
     open_dip = state.get("open_dip")
-    if not config.get("dip_alert_enabled", True):
+    if not config.get("dip_alert_enabled", True) or dip_w_cfg <= 0.0:
         dip_status_str = "꺼짐"
     elif isinstance(open_dip, dict):
         ex_ms = _safe_int(open_dip.get("exit_open_ms", 0), 0)
         ex_str = datetime.fromtimestamp(ex_ms / 1000.0, tz=timezone.utc).strftime('%H:%M UTC') if ex_ms > 0 else "시간 미정"
-        dip_status_str = f"단타 보유 중 (청산 {ex_str})"
+        od_w = max(0.0, min(1.0, _safe_float(open_dip.get("dip_max_weight", dip_w_cfg), dip_w_cfg)))
+        od_w_s = f" {od_w * 100:g}%" if od_w < 0.999 else ""
+        dip_status_str = f"단타{od_w_s} 보유 중 (청산 {ex_str})"
     elif config.get("dip_alert_cash_only", True) and pos != "CASH" and tw_pct >= 99.0:
         dip_status_str = "정지 (BTC 100% 보유 중)"
     else:

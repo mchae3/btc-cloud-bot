@@ -32,5 +32,6 @@
   "trend_kernel": "sma_donchian",
   "vol_target_pct": 75.0,
   "vol_lookback": 20,
-  "rebal_deadband_pct": 15.0
+  "rebal_deadband_pct": 15.0,
+  "dip_max_weight": 0.5
 }
