@@ -5,7 +5,7 @@
   "position": "CASH",
   "entry_price": 0.0,
   "entry_time_utc": "",
-  "last_evaluated_candle_ms": 1796515200000,
+  "last_evaluated_candle_ms": 1796601600000,
   "trades": [],
   "last_signal": "CASH",
   "last_touch_alerts": {},
@@ -175,9 +175,15 @@
       "equity": 8433.6,
       "btc_price": 46428.74,
       "position": "CASH"
+    },
+    {
+      "date": "2026-12-07",
+      "equity": 8433.6,
+      "btc_price": 47428.06,
+      "position": "CASH"
     }
   ],
-  "realized_vol_20d": 90.85905162133,
+  "realized_vol_20d": 92.02720879653975,
   "tranche_active": [
     0,
     0
