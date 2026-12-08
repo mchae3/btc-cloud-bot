@@ -2,12 +2,13 @@
 BTC Quant Lab — TFSA Multi-ETF Low-Frequency Engine (Pure Python 3.9)
 =====================================================================
 Implements QIS-7 validated TFSA zero-commission US 3x ETF + Gold + SGOV sleeves:
-  1. growth   (EW_SOXL_TQQQ_FBV60)     : 50% SOXL + 50% TQQQ, SMA40 2d-confirm + FBVol60 + SGOV
-     -> 11Y CAGR 35.9% | MDD 39.3% | Sh 1.02 | Val +99.7% | OOS +131.4% (MDD 19.8%, Sh 1.37)
+  1. growth   (M3_DynCap60_STG_FBV60 — Battle B Champion v2):
+     {SOXL, TQQQ, GLD} active-sleeve dynamic reallocation (cap 60% per asset), SMA40 2d + FBVol60 + SGOV
+     -> 11Y CAGR 33.9% | MDD 30.1% (-9.6%p) | Sh 1.09 | Cal 1.13 | Val +88.3% | OOS +128.3% (Sh 1.49) | Harsh +26.1%/yr
   2. balanced (EW_SOXL_TQQQ_GLD_FBV60) : 1/3 SOXL + 1/3 TQQQ + 1/3 GLD, SMA40 2d + FBVol60 + SGOV
-     -> 11Y CAGR 27.8% | MDD 24.7% | Sh 1.11 | Val +69.7% | OOS +102.7% (MDD 14.1%, Sh 1.53)
+     -> 11Y CAGR 28.6% | MDD 25.7% | Sh 1.13 | Val +69.9% | OOS +108.7% (MDD 14.1%, Sh 1.54)
   3. rotation (A3_Top2_B2060_FBV60)    : Top-2 of {SOXL,TQQQ,UPRO,GLD} by Blend(20d,60d) + FBVol60
-     -> 11Y CAGR 34.2% | MDD 36.6% | Sh 1.00 | Harsh #1 (CAGR 29.6% / MDD 35.1%) | OOS +147.8%
+     -> 11Y CAGR 34.0% | MDD 40.1% | Sh 1.00 | Harsh #1 (CAGR 28.1% / MDD 35.9%) | OOS +155.5%
 
 Strict QIS-7 Guarantees:
   - Pure stdlib Python 3.9 (runs identically in workspace, ~/.btc-quant-lab, and btc-cloud-bot).
@@ -382,14 +383,17 @@ def compute_tfsa_portfolio_from_bars(
         belows[s] = bl
 
     # Compute full causal histories for all 3 profiles
-    ew_growth_hist = []
+    dyn_growth_hist = []
     ew_bal_hist = []
     for i in range(n):
+        # Battle B Champion v2 (M3_DynCap60_STG_FBV60): active uptrends in {SOXL, TQQQ, GLD} share cash up to 60% cap
+        active_stg = [s for s in ("SOXL", "TQQQ", "GLD") if i >= 60 and trends[s][i]]
         wg = {}
-        for s in ("SOXL", "TQQQ"):
-            if i >= 60 and trends[s][i]:
-                wg[s] = 0.5 * _fbvol_scale(feats[s]["rv5"][i], feats[s]["rv20"][i], vol_target)
-        ew_growth_hist.append(wg)
+        if active_stg:
+            raw_slot = min(0.60, 1.0 / float(len(active_stg)))
+            for s in active_stg:
+                wg[s] = raw_slot * _fbvol_scale(feats[s]["rv5"][i], feats[s]["rv20"][i], vol_target)
+        dyn_growth_hist.append(wg)
 
         wb = {}
         for s in ("SOXL", "TQQQ", "GLD"):
@@ -447,11 +451,11 @@ def compute_tfsa_portfolio_from_bars(
     profiles = {
         "growth": _pack_profile(
             "growth",
-            "🚀 성장형 (SOXL·TQQQ 50:50)",
-            "SOXL 50% + TQQQ 50% 각 SMA40 2일확인 · FBVol60 · 유휴 SGOV",
-            "11년 CAGR 35.9% · MDD 39.3% · Sh 1.02 · OOS +131.4% (MDD 19.8%)",
-            ew_growth_hist[idx_prev],
-            ew_growth_hist[idx_cur],
+            "👑 동적 성장 v2 (SOXL·TQQQ·GLD 60%캡)",
+            "SOXL·TQQQ·GLD 중 상승 추세 자산에 유휴현금 동적 배분(최대 60%캡) · FBVol60 · 잔여 SGOV",
+            "Battle B 우승: 11년 CAGR 33.9% · MDD 30.1%(-9.6%p) · Sh 1.09 · OOS +128.3%(Sh 1.49)",
+            dyn_growth_hist[idx_prev],
+            dyn_growth_hist[idx_cur],
             seed,
             deadband_pct,
         ),
@@ -539,8 +543,8 @@ def format_tfsa_morning_line(snapshot=None):
     gr = snap["profiles"]["growth"]
     bal = snap["profiles"]["balanced"]
     return (
-        f"\n• <b>🏦 TFSA 성장(SOXL·TQQQ):</b> {_alloc_line_str(gr)} ({gr['action']['code']})"
-        f"\n• <b>🛡️ TFSA 초안정(+GLD):</b> {_alloc_line_str(bal)}"
+        f"\n• <b>🏦 TFSA 동적성장v2(STG60%캡):</b> {_alloc_line_str(gr)} ({gr['action']['code']})"
+        f"\n• <b>🛡️ TFSA 초안정(+GLD 3분할):</b> {_alloc_line_str(bal)}"
     )
 
 
