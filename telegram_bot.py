@@ -168,11 +168,19 @@ def format_toronto_morning_preview(config, state):
     diff_active = (cur_p / sma - 1.0) * 100.0
     badge, action_guide, cur_equity, total_ret, vol_mark = describe_position_action(state, snap, cur_p)
 
+    tfsa_block = ""
+    if bool(config.get("tfsa_alert_enabled", False)):
+        try:
+            import tfsa_portfolio
+            tfsa_block = tfsa_portfolio.format_tfsa_morning_line()
+        except Exception:
+            tfsa_block = ""
+
     return f"""<b>{badge} 아침 브리핑 ({now_toronto.strftime('%m/%d %H:%M %Z')})</b>
 • <b>행동:</b> {action_guide}
 • <b>현재가:</b> ${cur_p:,.0f} (24h <b>{chg_24h:+.2f}%</b> · {sma_len}일선 <b>{diff_active:+.2f}%</b>)
 • <b>거래량/장세:</b> {vol_mark} {snap['vol_ratio']:.2f}배(기준 {snap['vol_mult']}배) · {snap['regime_label']}
-• <b>잔고:</b> ${cur_equity:,.0f} (<b>{total_ret:+.2f}%</b>)"""
+• <b>잔고:</b> ${cur_equity:,.0f} (<b>{total_ret:+.2f}%</b>){tfsa_block}"""
 
 
 def dispatch_command(text, config, state, state_path=STATE_PATH, config_path=CONFIG_PATH):
@@ -193,6 +201,7 @@ def dispatch_command(text, config, state, state_path=STATE_PATH, config_path=CON
                 f"<b>⚡ 급락 단타 기준: {lb_h:g}h -{dp:g}% · 거래량 {vm:g}x{bear_note}</b>\n\n"
                 "<b>📌 사용 가능한 명령어:</b>\n"
                 "• <code>/status</code> 또는 <code>/상태</code>: 실시간 시세, 40일/200일선, 거래량 배수, 모의잔고 조회\n"
+                "• <code>/tfsa</code> 또는 <code>/etf</code>: 🏦 TFSA 멀티ETF(SOXL·TQQQ·GLD·SGOV) 실시간 권장 비중 조회\n"
                 "• <code>/touch</code> 또는 <code>/터치</code>: 40일선 / 200일선까지 남은 거리 및 감시 현황\n"
                 "• <code>/dip</code> 또는 <code>/급락</code>: ⚡ 현금대기 전용 급락 감시 현황 조회\n"
                 "• <code>/briefing</code> 또는 <code>/아침</code>: 🌅 토론토 모닝 브리핑 즉시 미리보기\n"
@@ -203,6 +212,13 @@ def dispatch_command(text, config, state, state_path=STATE_PATH, config_path=CON
                 "• <code>/oos</code> 또는 <code>/성과</code>: 🧪 실시간 미관측 OOS 점수판 (BTC 보유 대비 알파)\n"
                 "• <code>/help</code>: 도움말"
             ), state
+
+        if cmd in ("/tfsa", "/etf", "/포트폴리오", "tfsa", "포트폴리오"):
+            import tfsa_portfolio
+            seed_val = _safe_float(args[0], 1000.0) if args else _safe_float(config.get("tfsa_seed_usd", 1000.0), 1000.0)
+            if seed_val <= 0:
+                seed_val = 1000.0
+            return tfsa_portfolio.format_tfsa_telegram_report(seed_usd=seed_val), state
 
         if cmd in ("/v3", "/v3_airbag", "/v2", "/v2_2h", "/v1"):
             preset_key = cmd.lstrip("/")

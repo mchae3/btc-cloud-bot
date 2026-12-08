@@ -387,6 +387,12 @@ def sync_state_from_cloud(state, state_path=STATE_PATH, url=CLOUD_STATE_RAW_URL,
         state["last_morning_report_date"] = r_morn
         dirty = True
 
+    r_tfsa = str(remote.get("last_tfsa_report_date", "") or "")
+    l_tfsa = str(state.get("last_tfsa_report_date", "") or "")
+    if r_tfsa > l_tfsa:
+        state["last_tfsa_report_date"] = r_tfsa
+        dirty = True
+
     r_dip_ms = int(remote.get("last_dip_alert_candle_ms", 0) or 0)
     l_dip_ms = int(state.get("last_dip_alert_candle_ms", 0) or 0)
     r_dip_trades = remote.get("dip_trades") if isinstance(remote.get("dip_trades"), list) else []

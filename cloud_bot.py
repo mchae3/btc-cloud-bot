@@ -110,6 +110,34 @@ def run_cloud_monitor(state_path=STATE_PATH):
             state["last_morning_report_date"] = today_toronto_str
             save_state(state, state_path=state_path)
 
+    # 4. Weekday 15:50 ET TFSA Multi-ETF Close Check (Mon-Fri, >= 15:45 ET, once per trading day)
+    if (
+        bool(config.get("tfsa_alert_enabled", False))
+        and now_toronto.weekday() < 5
+        and (now_toronto.hour > 15 or (now_toronto.hour == 15 and now_toronto.minute >= 45))
+        and state.get("last_tfsa_report_date") != today_toronto_str
+    ):
+        try:
+            import tfsa_portfolio
+            seed_val = float(config.get("tfsa_seed_usd", 1000.0) or 1000.0)
+            snap = tfsa_portfolio.get_tfsa_live_snapshot(seed_usd=seed_val)
+            if snap.get("available"):
+                tfsa_msg = tfsa_portfolio.format_tfsa_telegram_report(
+                    snapshot=snap,
+                    seed_usd=seed_val,
+                    header_tag="🏦 [15:50 ET 장마감 점검] TFSA 멀티ETF 비중",
+                )
+                if send_telegram_message(config.get("bot_token"), config.get("chat_id"), tfsa_msg):
+                    print(f"Sent 15:50 ET TFSA Multi-ETF report for {today_toronto_str}!")
+                    state["last_tfsa_report_date"] = today_toronto_str
+                    save_state(state, state_path=state_path)
+                else:
+                    print(f"Failed to send 15:50 ET TFSA report for {today_toronto_str}; will retry.")
+            else:
+                print(f"Skipped 15:50 ET TFSA report: {snap.get('error')}")
+        except Exception as e:
+            print(f"Error in 15:50 ET TFSA report: {e}")
+
 
 def main():
     print("=" * 60)
