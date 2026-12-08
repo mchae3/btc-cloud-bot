@@ -4,6 +4,7 @@ Runs in background, handles commands, reliably triggers daily close evaluation a
 with catch-up recovery, and checks real-time 40d/200d SMA touch alerts every 30 seconds.
 """
 import json
+import signal
 import time
 import urllib.request
 from datetime import datetime, timezone
@@ -310,7 +311,74 @@ def dispatch_command(text, config, state, state_path=STATE_PATH, config_path=CON
         return "⚠️ 명령 처리 중 일시적인 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.", state
 
 
+def check_scheduled_reports(config, state, now_tor=None, state_path=STATE_PATH):
+    """
+    Autonomous 24/7 scheduled push reports (active ONLY when cloud_bot_primary is False, e.g. on GCP VM):
+      1) Daily 09:00 America/Toronto Morning Briefing (BTC v3 + TFSA v3 2-line summary)
+      2) Weekday 15:50 America/Toronto TFSA Multi-ETF v3 close check alert
+    Uses the same idempotency state keys as cloud_bot.py so reports never duplicate across restarts.
+    """
+    result = {"morning_sent": False, "tfsa_sent": False}
+    if bool(config.get("cloud_bot_primary", True)):
+        return result
+
+    token = str(config.get("bot_token", "")).strip()
+    chat_id = str(config.get("chat_id", "")).strip()
+    if not token or not chat_id:
+        return result
+
+    dt_tor = now_tor if now_tor is not None else datetime.now(TORONTO_TZ)
+    today_str = dt_tor.strftime("%Y-%m-%d")
+
+    # 1. Daily 09:00 America/Toronto Morning Briefing
+    if bool(config.get("enable_daily_report", True)) and dt_tor.hour >= 9:
+        if state.get("last_morning_report_date") != today_str:
+            try:
+                msg = format_toronto_morning_preview(config, state)
+                if send_telegram_message(token, chat_id, msg):
+                    state["last_morning_report_date"] = today_str
+                    save_state(state, state_path)
+                    result["morning_sent"] = True
+                    print(f"[{dt_tor.strftime('%Y-%m-%d %H:%M:%S %Z')}] Sent Toronto Morning Briefing ({today_str}).")
+            except Exception as exc:
+                print(f"Scheduled morning briefing error: {exc}")
+
+    # 2. Weekday 15:50 America/Toronto TFSA Multi-ETF close check alert
+    is_weekday = dt_tor.weekday() < 5
+    is_tfsa_time = (dt_tor.hour > 15) or (dt_tor.hour == 15 and dt_tor.minute >= 50)
+    if bool(config.get("tfsa_alert_enabled", False)) and is_weekday and is_tfsa_time:
+        if state.get("last_tfsa_report_date") != today_str:
+            try:
+                import tfsa_portfolio
+                seed_val = _safe_float(config.get("tfsa_seed_usd", 1000.0), 1000.0)
+                msg = tfsa_portfolio.format_tfsa_telegram_report(
+                    seed_usd=seed_val,
+                    header_tag="🏦 TFSA 멀티ETF 15:50 ET 장마감 점검",
+                )
+                if send_telegram_message(token, chat_id, msg):
+                    state["last_tfsa_report_date"] = today_str
+                    save_state(state, state_path)
+                    result["tfsa_sent"] = True
+                    print(f"[{dt_tor.strftime('%Y-%m-%d %H:%M:%S %Z')}] Sent 15:50 ET TFSA report ({today_str}).")
+            except Exception as exc:
+                print(f"Scheduled TFSA report error: {exc}")
+
+    return result
+
+
 def main():
+    stop_flag = {"stop": False}
+
+    def _handle_stop(signum, _frame):
+        stop_flag["stop"] = True
+        print(f"\nReceived signal {signum}; shutting down cleanly...")
+
+    for _sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(_sig, _handle_stop)
+        except Exception:
+            pass
+
     print("=" * 60)
     print("🚀 Starting BTC Quant Lab Telegram Bot Daemon (Model C 40/40 Hybrid)...")
     config = load_config()
@@ -323,13 +391,15 @@ def main():
 
     print(f"✅ Target Chat ID: {chat_id}")
     print(f"✅ Active Strategy: {_strategy_display_name(config)}")
+    print(f"✅ Mode: {'Cloud-Synced Secondary' if bool(config.get('cloud_bot_primary', True)) else '24/7 Autonomous Master'}")
 
     offset = None
     last_touch_check_ts = 0.0
     last_daily_attempt_ts = 0.0
     last_cloud_sync_ts = 0.0
+    last_sched_check_ts = 0.0
 
-    while True:
+    while not stop_flag["stop"]:
         try:
             config = load_config()
             state = load_state(config)
@@ -337,8 +407,8 @@ def main():
             now_utc = datetime.now(timezone.utc)
             cloud_primary = bool(config.get("cloud_bot_primary", True))
 
-            # Periodically sync state from 24/7 GitHub Cloud Bot so local state never drifts or double-sends
-            if now_ts - last_cloud_sync_ts >= 30:
+            # Periodically sync state from GitHub Cloud Bot only when running as secondary to GitHub Actions
+            if cloud_primary and (now_ts - last_cloud_sync_ts >= 30):
                 last_cloud_sync_ts = now_ts
                 sync_state_from_cloud(state)
 
@@ -349,22 +419,27 @@ def main():
             if daily_ready and should_run_daily_evaluation(now_utc, state.get("last_evaluated_candle_ms", 0)):
                 if now_ts - last_daily_attempt_ts >= 60:
                     last_daily_attempt_ts = now_ts
-                    sync_state_from_cloud(state)
+                    if cloud_primary:
+                        sync_state_from_cloud(state)
                     if should_run_daily_evaluation(now_utc, state.get("last_evaluated_candle_ms", 0)):
                         print(f"[{now_utc.isoformat()}] Closed UTC daily candle detected. Evaluating Model C signal...")
                         state, info = evaluate_signal_and_step(config, state, manual_check=False)
 
-            # 2. Real-time SMA Touch & Idle-Cash 2h Dip Check
+            # 2. Real-time SMA Touch & Idle-Cash 2h Dip Check + Autonomous Scheduled Reports (09:00 & 15:50 ET)
             # When cloud_bot_primary is True, GitHub Actions handles scheduled push alerts;
-            # local daemon only runs autonomous push checks when cloud_bot_primary is False.
+            # daemon runs autonomous push checks when cloud_bot_primary is False (e.g. GCP 24/7 Master).
             if not cloud_primary and (now_ts - last_touch_check_ts >= 30):
                 last_touch_check_ts = now_ts
                 check_sma_touch_alert(config, state)
                 check_dip_alert(config, state, scan_bars=6)
 
+            if not cloud_primary and (now_ts - last_sched_check_ts >= 60):
+                last_sched_check_ts = now_ts
+                check_scheduled_reports(config, state)
+
             # 3. Poll for incoming user commands
             updates = get_telegram_updates(token, offset)
-            if updates:
+            if updates and cloud_primary:
                 sync_state_from_cloud(state)
             for upd in updates:
                 offset = upd["update_id"] + 1
@@ -383,7 +458,8 @@ def main():
                 if reply:
                     send_telegram_message(token, sender_chat_id, reply)
 
-            time.sleep(2)
+            if not stop_flag["stop"]:
+                time.sleep(2)
         except KeyboardInterrupt:
             print("\nBot stopped by user.")
             break
