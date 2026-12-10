@@ -366,6 +366,37 @@ def check_scheduled_reports(config, state, now_tor=None, state_path=STATE_PATH):
     return result
 
 
+def sync_tfsa_oos_scheduled(config, state, now_tor=None, state_path=STATE_PATH, snapshot=None):
+    """
+    Autonomous daily confirmed-close OOS paper-ledger booking for TFSA v3 + 50:50 Unified.
+    Active when cloud_bot_primary is False (GCP 24/7 Master). Idempotent per confirmed US trading day:
+      - Initializes on first run if state['tfsa_oos'] is absent.
+      - Books new confirmed closed US trading day automatically (e.g. after 16:15 ET or next morning).
+    """
+    if bool(config.get("cloud_bot_primary", True)):
+        return False
+    dt_tor = now_tor if now_tor is not None else datetime.now(TORONTO_TZ)
+    has_ledger = isinstance(state.get("tfsa_oos"), dict) and bool(state["tfsa_oos"].get("start_date"))
+    is_weekday = dt_tor.weekday() < 5
+    after_close = (dt_tor.hour > 16) or (dt_tor.hour == 16 and dt_tor.minute >= 15)
+    # Run immediately on first init, after US close (16:15+ ET), or morning catch-up (08:00~10:00 ET)
+    should_sync = (not has_ledger) or (is_weekday and after_close) or (8 <= dt_tor.hour <= 10)
+    if not should_sync:
+        return False
+    try:
+        import tfsa_portfolio
+        updated, _ = tfsa_portfolio.sync_tfsa_and_unified_oos_state(config, state, snapshot=snapshot)
+        if updated:
+            save_state(state, state_path)
+            t_d = (state.get("tfsa_oos") or {}).get("last_closed_date", "")
+            u_eq = (state.get("unified_50_50_oos") or {}).get("history", [{}])[-1].get("equity", 0.0)
+            print(f"[{dt_tor.strftime('%Y-%m-%d %H:%M:%S %Z')}] Booked TFSA v3 + 50:50 OOS ledger ({t_d} · 50:50=${u_eq:,.2f}).")
+        return bool(updated)
+    except Exception as exc:
+        print(f"Scheduled TFSA OOS ledger sync error: {exc}")
+        return False
+
+
 def main():
     stop_flag = {"stop": False}
 
@@ -398,6 +429,7 @@ def main():
     last_daily_attempt_ts = 0.0
     last_cloud_sync_ts = 0.0
     last_sched_check_ts = 0.0
+    last_tfsa_oos_sync_ts = 0.0
 
     while not stop_flag["stop"]:
         try:
@@ -436,6 +468,9 @@ def main():
             if not cloud_primary and (now_ts - last_sched_check_ts >= 60):
                 last_sched_check_ts = now_ts
                 check_scheduled_reports(config, state)
+                if now_ts - last_tfsa_oos_sync_ts >= 900 or not isinstance(state.get("tfsa_oos"), dict):
+                    last_tfsa_oos_sync_ts = now_ts
+                    sync_tfsa_oos_scheduled(config, state)
 
             # 3. Poll for incoming user commands
             updates = get_telegram_updates(token, offset)

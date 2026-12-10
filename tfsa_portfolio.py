@@ -400,16 +400,25 @@ def compute_tfsa_portfolio_from_bars(
 
     dates = [b["date"] for b in soxl_bars]
     aligned_close = {}
+    aligned_open = {}
     for sym in TFSA_SYMBOLS:
         by_d = {b["date"]: float(b["close"]) for b in bars_by_sym[sym] if (as_of_date is None or b["date"] < as_of_date)}
+        by_o = {b["date"]: float(b.get("open") or b["close"]) for b in bars_by_sym[sym] if (as_of_date is None or b["date"] < as_of_date)}
         arr = []
+        arr_o = []
         last_v = None
+        last_o = None
         for d in dates:
             v = by_d.get(d)
+            vo = by_o.get(d)
             if v is not None and v > 0:
                 last_v = v
+            if vo is not None and vo > 0:
+                last_o = vo
             arr.append(v if (v is not None and v > 0) else last_v)
+            arr_o.append(vo if (vo is not None and vo > 0) else (last_o if last_o is not None else last_v))
         aligned_close[sym] = arr
+        aligned_open[sym] = arr_o
 
     raw_dxy_bars = dxy_bars if dxy_bars is not None else bars_by_sym.get(DXY_SYMBOL)
     dxy_aligned = _align_causal_close_series(raw_dxy_bars, dates, as_of_date=as_of_date)
@@ -580,6 +589,29 @@ def compute_tfsa_portfolio_from_bars(
         ),
     }
 
+    idx_closed = max(0, n - 2) if is_provisional else (n - 1)
+    dxy_closed_tight = bool(
+        dxy_aligned[idx_closed] is not None
+        and dxy_sma[idx_closed] is not None
+        and dxy_sma[idx_closed] > 0
+        and dxy_aligned[idx_closed] > dxy_sma[idx_closed]
+    )
+    closed_snapshot = {
+        "date": dates[idx_closed],
+        "opens": {
+            s: round(float(aligned_open[s][idx_closed]), 6)
+            for s in TFSA_SYMBOLS
+            if idx_closed < len(aligned_open[s]) and aligned_open[s][idx_closed] is not None
+        },
+        "closes": {
+            s: round(float(aligned_close[s][idx_closed]), 6)
+            for s in TFSA_SYMBOLS
+            if aligned_close[s][idx_closed] is not None
+        },
+        "targetWeights": {s: round(float(dyn_growth_hist[idx_closed].get(s, 0.0)), 6) for s in TFSA_SYMBOLS},
+        "dxyTightening": dxy_closed_tight,
+    }
+
     return {
         "available": True,
         "asOfDate": dates[idx_cur],
@@ -591,6 +623,7 @@ def compute_tfsa_portfolio_from_bars(
         "deadbandPct": float(deadband_pct),
         "defaultProfile": "growth",
         "macroFilter": macro_filter,
+        "closedSnapshot": closed_snapshot,
         "assets": assets_summary,
         "profiles": profiles,
         "auditNote": "QIS-7 11년(16~26) 검증 · TFSA 비과세·수수료 0% · 익일 시가 체결 · 15% 데드밴드 · DXY40 유동성 필터",
@@ -714,3 +747,558 @@ def format_tfsa_telegram_report(snapshot=None, seed_usd=1000.0, header_tag="🏦
         f"<b>📊 종목별 SMA40 · FBVol60 상태</b>\n" + "\n".join(asset_lines) + "\n\n"
         f"<i>※ 15:50 ET 기준 확인 → 익일 시가 체결 · 불필요한 잦은 매매 차단(TFSA 친화)</i>"
     )
+
+
+# ---------------------------------------------------------------------------
+# Live Forward-OOS Paper Ledgers: TFSA v3 (H5_DXY40_M60) & 50:50 Unified
+# ---------------------------------------------------------------------------
+
+def _safe_num(val, default=0.0):
+    try:
+        v = float(val)
+        return v if math.isfinite(v) else float(default)
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _date_gap_days(prev_date_str, cur_date_str):
+    try:
+        d0 = datetime.strptime(str(prev_date_str)[:10], "%Y-%m-%d")
+        d1 = datetime.strptime(str(cur_date_str)[:10], "%Y-%m-%d")
+        return max(0, (d1 - d0).days)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _mark_tfsa_holdings(cash, shares, prices):
+    total = _safe_num(cash, 0.0)
+    invested = 0.0
+    for sym, qty in (shares or {}).items():
+        q = _safe_num(qty, 0.0)
+        p = _safe_num((prices or {}).get(sym, 0.0), 0.0)
+        if q > 1e-12 and p > 0.0:
+            mv = q * p
+            total += mv
+            invested += mv
+    return total, invested
+
+
+def update_tfsa_oos_ledger(
+    state,
+    snapshot,
+    seed_usd=1000.0,
+    slip_rate=0.0005,
+    sgov_annual_yield=0.04,
+    deadband_pct=DEFAULT_DEADBAND_PCT,
+):
+    """
+    Strictly causal, idempotent daily confirmed-close paper ledger for TFSA v3 (H5_DXY40_M60).
+      - Uses ONLY snapshot['closedSnapshot'] (confirmed US closed day; never provisional preview).
+      - Day 0: initializes cash=seed_usd, queues Day 0 targetWeights for Day 1 OPEN.
+      - Day T > last_closed_date:
+          1) Accrues SGOV idle-cash yield over calendar gap days.
+          2) Executes pending_target_weights (from Day T-1 close) at Day T OPEN with 15% deadband & 0.05% slip.
+          3) Marks to market at Day T CLOSE, records history & MDD, queues Day T targetWeights for Day T+1 OPEN.
+    Returns True if state['tfsa_oos'] was initialized or stepped forward, False if already up-to-date.
+    """
+    if not isinstance(state, dict) or not isinstance(snapshot, dict) or not snapshot.get("available"):
+        return False
+    cs = snapshot.get("closedSnapshot")
+    if not isinstance(cs, dict):
+        return False
+    c_date = str(cs.get("date") or "").strip()[:10]
+    opens = cs.get("opens") if isinstance(cs.get("opens"), dict) else {}
+    closes = cs.get("closes") if isinstance(cs.get("closes"), dict) else {}
+    target_w = cs.get("targetWeights") if isinstance(cs.get("targetWeights"), dict) else {}
+    dxy_tight = bool(cs.get("dxyTightening", False))
+    if not c_date or not closes:
+        return False
+
+    seed = max(1.0, _safe_num(seed_usd, 1000.0))
+    slip = max(0.0, _safe_num(slip_rate, 0.0005))
+    sgov_y = max(0.0, _safe_num(sgov_annual_yield, 0.04))
+    db = max(0.0, _safe_num(deadband_pct, DEFAULT_DEADBAND_PCT)) / 100.0
+
+    ledger = state.get("tfsa_oos")
+    if not isinstance(ledger, dict) or not ledger.get("start_date"):
+        ledger = {
+            "profile": "growth_v3_dxy40",
+            "start_date": c_date,
+            "last_closed_date": c_date,
+            "initial_seed": round(seed, 2),
+            "cash": round(seed, 6),
+            "shares": {},
+            "last_prices": {s: round(_safe_num(closes.get(s), 0.0), 6) for s in TFSA_SYMBOLS if _safe_num(closes.get(s), 0.0) > 0},
+            "pending_target_weights": {s: round(_safe_num(target_w.get(s), 0.0), 6) for s in TFSA_SYMBOLS},
+            "peak_equity": round(seed, 6),
+            "max_drawdown_pct": 0.0,
+            "rebalance_count": 0,
+            "total_sgov_yield_usd": 0.0,
+            "total_slippage_usd": 0.0,
+            "dxy_tightening": dxy_tight,
+            "trades": [],
+            "history": [
+                {
+                    "date": c_date,
+                    "equity": round(seed, 2),
+                    "cash": round(seed, 2),
+                    "invested_pct": 0.0,
+                    "dxy_tight": dxy_tight,
+                }
+            ],
+        }
+        state["tfsa_oos"] = ledger
+        return True
+
+    last_date = str(ledger.get("last_closed_date") or "")[:10]
+    if last_date and c_date <= last_date:
+        return False
+
+    cash = _safe_num(ledger.get("cash"), seed)
+    shares = {
+        str(k): _safe_num(v, 0.0)
+        for k, v in (ledger.get("shares") or {}).items()
+        if _safe_num(v, 0.0) > 1e-12
+    }
+    prev_prices = ledger.get("last_prices") if isinstance(ledger.get("last_prices"), dict) else {}
+    pending_w = ledger.get("pending_target_weights") if isinstance(ledger.get("pending_target_weights"), dict) else {}
+
+    # 1) Accrue SGOV idle-cash interest across calendar gap days
+    gap_days = _date_gap_days(last_date, c_date) if last_date else 0
+    if gap_days > 0 and cash > 0.0 and sgov_y > 0.0:
+        interest = cash * ((1.0 + sgov_y) ** (gap_days / 365.25) - 1.0)
+        cash += interest
+        ledger["total_sgov_yield_usd"] = round(_safe_num(ledger.get("total_sgov_yield_usd"), 0.0) + interest, 6)
+
+    # 2) Execute pending_target_weights (known at prev close) at Day T OPEN
+    exec_prices = {}
+    for s in TFSA_SYMBOLS:
+        po = _safe_num(opens.get(s), 0.0)
+        pc = _safe_num(closes.get(s), 0.0)
+        pp = _safe_num(prev_prices.get(s), 0.0)
+        exec_prices[s] = po if po > 0 else (pc if pc > 0 else pp)
+
+    eq_open, _ = _mark_tfsa_holdings(cash, shares, exec_prices)
+    cur_w = {}
+    for s in TFSA_SYMBOLS:
+        q = shares.get(s, 0.0)
+        px = exec_prices.get(s, 0.0)
+        cur_w[s] = (q * px / eq_open) if (eq_open > 1e-9 and px > 0) else 0.0
+
+    # Deadband gate: full BUY/SELL always triggers; partial rebalance < deadband holds
+    sells = []
+    buys = []
+    for s in TFSA_SYMBOLS:
+        px = exec_prices.get(s, 0.0)
+        if px <= 0.0:
+            continue
+        cw = cur_w.get(s, 0.0)
+        tw = max(0.0, _safe_num(pending_w.get(s), 0.0))
+        flipped = (cw <= 1e-6 and tw > 1e-6) or (cw > 1e-6 and tw <= 1e-6)
+        if not flipped and abs(tw - cw) < db:
+            continue
+        target_val = eq_open * tw
+        cur_val = shares.get(s, 0.0) * px
+        delta_val = target_val - cur_val
+        if delta_val < -1e-6:
+            sells.append((s, px, tw, cur_val, target_val))
+        elif delta_val > 1e-6:
+            buys.append((s, px, tw, cur_val, target_val))
+
+    trades = ledger.setdefault("trades", [])
+    if not isinstance(trades, list):
+        trades = []
+        ledger["trades"] = trades
+    total_slip = _safe_num(ledger.get("total_slippage_usd"), 0.0)
+    did_rebal = False
+
+    # Sells first so cash is available for buys
+    for s, px, tw, cur_val, target_val in sells:
+        if tw <= 1e-6:
+            sell_qty = shares.get(s, 0.0)
+        else:
+            sell_qty = min(shares.get(s, 0.0), max(0.0, (cur_val - target_val) / px))
+        if sell_qty <= 1e-12:
+            continue
+        fill_px = px * (1.0 - slip)
+        proceeds = sell_qty * fill_px
+        total_slip += sell_qty * px * slip
+        cash += proceeds
+        rem_qty = shares.get(s, 0.0) - sell_qty
+        if rem_qty <= 1e-12 or tw <= 1e-6:
+            shares.pop(s, None)
+        else:
+            shares[s] = rem_qty
+        did_rebal = True
+        trades.append({
+            "date": c_date,
+            "symbol": s,
+            "action": "SELL_ALL" if tw <= 1e-6 else "TRIM",
+            "qty": round(sell_qty, 6),
+            "price": round(fill_px, 4),
+            "usd": round(proceeds, 2),
+            "target_pct": round(tw * 100.0, 1),
+        })
+
+    for s, px, tw, cur_val, target_val in buys:
+        need_usd = max(0.0, target_val - cur_val)
+        spend_usd = min(cash, need_usd)
+        if spend_usd <= 1e-6:
+            continue
+        fill_px = px * (1.0 + slip)
+        buy_qty = spend_usd / fill_px
+        total_slip += buy_qty * px * slip
+        cash -= spend_usd
+        shares[s] = shares.get(s, 0.0) + buy_qty
+        did_rebal = True
+        trades.append({
+            "date": c_date,
+            "symbol": s,
+            "action": "BUY" if cur_val <= 1e-6 else "ADD",
+            "qty": round(buy_qty, 6),
+            "price": round(fill_px, 4),
+            "usd": round(spend_usd, 2),
+            "target_pct": round(tw * 100.0, 1),
+        })
+
+    if did_rebal:
+        ledger["rebalance_count"] = int(ledger.get("rebalance_count", 0) or 0) + 1
+    if len(trades) > 100:
+        del trades[:-100]
+
+    # 3) Mark-to-market at Day T CLOSE
+    close_prices = {}
+    for s in TFSA_SYMBOLS:
+        pc = _safe_num(closes.get(s), 0.0)
+        close_prices[s] = pc if pc > 0 else exec_prices.get(s, 0.0)
+    eq_close, inv_close = _mark_tfsa_holdings(cash, shares, close_prices)
+    peak = max(_safe_num(ledger.get("peak_equity"), seed), eq_close)
+    dd_pct = ((peak - eq_close) / peak * 100.0) if peak > 0 else 0.0
+    mdd_pct = max(_safe_num(ledger.get("max_drawdown_pct"), 0.0), dd_pct)
+
+    ledger["last_closed_date"] = c_date
+    ledger["cash"] = round(cash, 6)
+    ledger["shares"] = {k: round(v, 8) for k, v in shares.items() if v > 1e-12}
+    ledger["last_prices"] = {k: round(v, 6) for k, v in close_prices.items() if v > 0}
+    ledger["pending_target_weights"] = {s: round(_safe_num(target_w.get(s), 0.0), 6) for s in TFSA_SYMBOLS}
+    ledger["peak_equity"] = round(peak, 6)
+    ledger["max_drawdown_pct"] = round(mdd_pct, 4)
+    ledger["total_slippage_usd"] = round(total_slip, 6)
+    ledger["dxy_tightening"] = dxy_tight
+
+    hist = ledger.setdefault("history", [])
+    if not isinstance(hist, list):
+        hist = []
+        ledger["history"] = hist
+    pt = {
+        "date": c_date,
+        "equity": round(eq_close, 2),
+        "cash": round(cash, 2),
+        "invested_pct": round((inv_close / eq_close * 100.0) if eq_close > 0 else 0.0, 1),
+        "dxy_tight": dxy_tight,
+    }
+    if hist and isinstance(hist[-1], dict) and hist[-1].get("date") == c_date:
+        hist[-1] = pt
+    else:
+        hist.append(pt)
+    if len(hist) > 1500:
+        del hist[:-1500]
+    return True
+
+
+def update_unified_oos_ledger(
+    state,
+    btc_equity,
+    tfsa_equity,
+    date_str,
+    initial_seed=1000.0,
+    deadband=0.10,
+    transfer_fee=0.0020,
+):
+    """
+    Strictly causal, idempotent 50:50 Unified (BTC v3 + TFSA v3) forward-OOS paper ledger.
+    Applies 1-day lagged 10% drift-band rebalancing with 0.20% transfer friction.
+    """
+    if not isinstance(state, dict):
+        return False
+    be = _safe_num(btc_equity, 0.0)
+    te = _safe_num(tfsa_equity, 0.0)
+    d_str = str(date_str or "").strip()[:10]
+    if be <= 0.0 or te <= 0.0 or not d_str:
+        return False
+
+    seed = max(1.0, _safe_num(initial_seed, 1000.0))
+    db = max(0.0, _safe_num(deadband, 0.10))
+    tfee = max(0.0, _safe_num(transfer_fee, 0.0020))
+
+    u = state.get("unified_50_50_oos")
+    if not isinstance(u, dict) or not u.get("start_date"):
+        u = {
+            "start_date": d_str,
+            "last_date": d_str,
+            "initial_seed": round(seed, 2),
+            "btc_sleeve_usd": round(seed * 0.5, 6),
+            "tfsa_sleeve_usd": round(seed * 0.5, 6),
+            "prev_btc_ref_eq": round(be, 6),
+            "prev_tfsa_ref_eq": round(te, 6),
+            "prev_btc_weight": 0.5,
+            "peak_equity": round(seed, 6),
+            "max_drawdown_pct": 0.0,
+            "rebalance_count": 0,
+            "total_transfer_fee_usd": 0.0,
+            "history": [
+                {
+                    "date": d_str,
+                    "equity": round(seed, 2),
+                    "btc_weight_pct": 50.0,
+                    "btc_sleeve_usd": round(seed * 0.5, 2),
+                    "tfsa_sleeve_usd": round(seed * 0.5, 2),
+                }
+            ],
+        }
+        state["unified_50_50_oos"] = u
+        return True
+
+    last_d = str(u.get("last_date") or "")[:10]
+    if last_d and d_str <= last_d:
+        return False
+
+    prev_be = _safe_num(u.get("prev_btc_ref_eq"), be)
+    prev_te = _safe_num(u.get("prev_tfsa_ref_eq"), te)
+    val_b = _safe_num(u.get("btc_sleeve_usd"), seed * 0.5) * ((be / prev_be) if prev_be > 0 else 1.0)
+    val_t = _safe_num(u.get("tfsa_sleeve_usd"), seed * 0.5) * ((te / prev_te) if prev_te > 0 else 1.0)
+    tot = val_b + val_t
+    cur_wb = (val_b / tot) if tot > 0 else 0.5
+    prev_wb = _safe_num(u.get("prev_btc_weight"), 0.5)
+
+    # Strictly lagged 10% drift rebalance trigger (uses prev_btc_weight from prior date)
+    if tot > 0 and abs(0.5 - prev_wb) >= db:
+        shift_usd = abs(0.5 - cur_wb) * tot
+        fee = shift_usd * tfee
+        tot_after = max(0.0, tot - fee)
+        val_b = tot_after * 0.5
+        val_t = tot_after * 0.5
+        tot = tot_after
+        cur_wb = 0.5
+        u["rebalance_count"] = int(u.get("rebalance_count", 0) or 0) + 1
+        u["total_transfer_fee_usd"] = round(_safe_num(u.get("total_transfer_fee_usd"), 0.0) + fee, 6)
+
+    peak = max(_safe_num(u.get("peak_equity"), seed), tot)
+    dd_pct = ((peak - tot) / peak * 100.0) if peak > 0 else 0.0
+    mdd_pct = max(_safe_num(u.get("max_drawdown_pct"), 0.0), dd_pct)
+
+    u["last_date"] = d_str
+    u["btc_sleeve_usd"] = round(val_b, 6)
+    u["tfsa_sleeve_usd"] = round(val_t, 6)
+    u["prev_btc_ref_eq"] = round(be, 6)
+    u["prev_tfsa_ref_eq"] = round(te, 6)
+    u["prev_btc_weight"] = round(cur_wb, 6)
+    u["peak_equity"] = round(peak, 6)
+    u["max_drawdown_pct"] = round(mdd_pct, 4)
+
+    hist = u.setdefault("history", [])
+    if not isinstance(hist, list):
+        hist = []
+        u["history"] = hist
+    pt = {
+        "date": d_str,
+        "equity": round(tot, 2),
+        "btc_weight_pct": round(cur_wb * 100.0, 1),
+        "btc_sleeve_usd": round(val_b, 2),
+        "tfsa_sleeve_usd": round(val_t, 2),
+    }
+    if hist and isinstance(hist[-1], dict) and hist[-1].get("date") == d_str:
+        hist[-1] = pt
+    else:
+        hist.append(pt)
+    if len(hist) > 1500:
+        del hist[:-1500]
+    return True
+
+
+def sync_tfsa_and_unified_oos_state(config, state, snapshot=None, current_btc_price=None):
+    """
+    Idempotently book the latest confirmed closed US trading day into state['tfsa_oos']
+    and step state['unified_50_50_oos'] forward. Never raises.
+    Returns (updated_bool, snapshot_or_none).
+    """
+    try:
+        seed_val = _safe_num((config or {}).get("tfsa_seed_usd", 1000.0), 1000.0)
+        snap = snapshot if snapshot is not None else get_tfsa_live_snapshot(seed_usd=seed_val)
+        if not isinstance(snap, dict) or not snap.get("available"):
+            return False, snap
+        updated_tfsa = update_tfsa_oos_ledger(state, snap, seed_usd=seed_val)
+        ledger = state.get("tfsa_oos") if isinstance(state.get("tfsa_oos"), dict) else None
+        if not ledger:
+            return updated_tfsa, snap
+
+        # Compute current BTC paper account equity for 50:50 unified sleeve synchronization
+        import paper_trader
+        btc_p = _safe_num(current_btc_price, 0.0)
+        if btc_p <= 0.0:
+            hist_btc = state.get("oos_equity_history") if isinstance(state.get("oos_equity_history"), list) else []
+            if hist_btc and isinstance(hist_btc[-1], dict):
+                btc_p = _safe_num(hist_btc[-1].get("btc_price"), 0.0)
+            if btc_p <= 0.0:
+                btc_p = _safe_num(paper_trader.fetch_binance_ticker_price(), 0.0)
+        btc_eq = paper_trader.compute_account_equity(state, btc_p if btc_p > 0 else None)
+        tfsa_eq, _ = _mark_tfsa_holdings(ledger.get("cash", 0.0), ledger.get("shares"), ledger.get("last_prices"))
+        book_date = str(ledger.get("last_closed_date") or "")[:10]
+        updated_uni = update_unified_oos_ledger(state, btc_eq, tfsa_eq, book_date, initial_seed=seed_val)
+        return bool(updated_tfsa or updated_uni), snap
+    except Exception:
+        return False, snapshot
+
+
+def compute_tfsa_and_unified_oos_scorecard(config, state, snapshot=None, current_btc_price=None):
+    """
+    Read-only live mark-to-market scorecard for TFSA v3 and 50:50 Unified OOS paper ledgers.
+    Does NOT mutate state.
+    """
+    out = {"tfsa_oos": None, "unified_50_50_oos": None}
+    if not isinstance(state, dict):
+        return out
+
+    live_prices = {}
+    if isinstance(snapshot, dict) and snapshot.get("available"):
+        for a in (snapshot.get("assets") or []):
+            if isinstance(a, dict) and a.get("symbol") and _safe_num(a.get("price"), 0.0) > 0:
+                live_prices[a["symbol"]] = _safe_num(a["price"], 0.0)
+
+    ledger = state.get("tfsa_oos") if isinstance(state.get("tfsa_oos"), dict) else None
+    tfsa_live_eq = None
+    if ledger and ledger.get("start_date"):
+        seed = max(1.0, _safe_num(ledger.get("initial_seed"), 1000.0))
+        cash = _safe_num(ledger.get("cash"), seed)
+        shares = ledger.get("shares") if isinstance(ledger.get("shares"), dict) else {}
+        saved_px = ledger.get("last_prices") if isinstance(ledger.get("last_prices"), dict) else {}
+        mark_px = dict(saved_px)
+        mark_px.update(live_prices)
+        cur_eq, inv_val = _mark_tfsa_holdings(cash, shares, mark_px)
+        tfsa_live_eq = cur_eq
+        ret_pct = ((cur_eq / seed) - 1.0) * 100.0
+        peak = max(_safe_num(ledger.get("peak_equity"), seed), cur_eq)
+        live_dd = ((peak - cur_eq) / peak * 100.0) if peak > 0 else 0.0
+        mdd_pct = max(_safe_num(ledger.get("max_drawdown_pct"), 0.0), live_dd)
+        hist = ledger.get("history") if isinstance(ledger.get("history"), list) else []
+        start_d = str(ledger.get("start_date"))[:10]
+        today_et = datetime.now(ET_TZ).strftime("%Y-%m-%d")
+        days_el = _date_gap_days(start_d, today_et)
+        inv_pct = (inv_val / cur_eq * 100.0) if cur_eq > 0 else 0.0
+        rebal_cnt = int(ledger.get("rebalance_count", 0) or 0)
+        holdings = {}
+        for s, q in shares.items():
+            qf = _safe_num(q, 0.0)
+            px = _safe_num(mark_px.get(s), 0.0)
+            if qf > 1e-12 and px > 0 and cur_eq > 0:
+                holdings[s] = {"qty": round(qf, 4), "usd": round(qf * px, 2), "weight_pct": round(qf * px / cur_eq * 100.0, 1)}
+        out["tfsa_oos"] = {
+            "profile": str(ledger.get("profile") or "growth_v3_dxy40"),
+            "start_date": start_d,
+            "last_closed_date": str(ledger.get("last_closed_date") or start_d)[:10],
+            "days_elapsed": int(days_el),
+            "history_days": len(hist),
+            "initial_equity": round(seed, 2),
+            "current_equity": round(cur_eq, 2),
+            "return_pct": round(ret_pct, 2),
+            "mdd_pct": round(mdd_pct, 2),
+            "invested_pct": round(inv_pct, 1),
+            "cash_sgov_pct": round(max(0.0, 100.0 - inv_pct), 1),
+            "rebalance_count": rebal_cnt,
+            "total_sgov_yield_usd": round(_safe_num(ledger.get("total_sgov_yield_usd"), 0.0), 2),
+            "dxy_tightening": bool(ledger.get("dxy_tightening", False)),
+            "holdings": holdings,
+            "pending_target_weights": ledger.get("pending_target_weights") or {},
+            "sample_status": (
+                f"초기 미관측 OOS 누적 중 ({len(hist)}영업일 · {rebal_cnt}회 리밸)"
+                if len(hist) < 60 else
+                f"실시간 미관측 OOS 누적 중 ({len(hist)}영업일 · {rebal_cnt}회 리밸)"
+            ),
+        }
+
+    u = state.get("unified_50_50_oos") if isinstance(state.get("unified_50_50_oos"), dict) else None
+    if u and u.get("start_date"):
+        seed_u = max(1.0, _safe_num(u.get("initial_seed"), 1000.0))
+        val_b = _safe_num(u.get("btc_sleeve_usd"), seed_u * 0.5)
+        val_t = _safe_num(u.get("tfsa_sleeve_usd"), seed_u * 0.5)
+        prev_be = _safe_num(u.get("prev_btc_ref_eq"), 0.0)
+        prev_te = _safe_num(u.get("prev_tfsa_ref_eq"), 0.0)
+        try:
+            import paper_trader
+            btc_live_eq = paper_trader.compute_account_equity(
+                state,
+                _safe_num(current_btc_price, 0.0) if _safe_num(current_btc_price, 0.0) > 0 else None,
+            )
+            if prev_be > 0 and btc_live_eq > 0:
+                val_b = val_b * (btc_live_eq / prev_be)
+        except Exception:
+            pass
+        if prev_te > 0 and tfsa_live_eq is not None and tfsa_live_eq > 0:
+            val_t = val_t * (tfsa_live_eq / prev_te)
+
+        tot_u = val_b + val_t
+        ret_u = ((tot_u / seed_u) - 1.0) * 100.0
+        peak_u = max(_safe_num(u.get("peak_equity"), seed_u), tot_u)
+        dd_u = ((peak_u - tot_u) / peak_u * 100.0) if peak_u > 0 else 0.0
+        mdd_u = max(_safe_num(u.get("max_drawdown_pct"), 0.0), dd_u)
+        wb_pct = (val_b / tot_u * 100.0) if tot_u > 0 else 50.0
+        wt_pct = max(0.0, 100.0 - wb_pct)
+        drift_pct = abs(wb_pct - 50.0)
+        hist_u = u.get("history") if isinstance(u.get("history"), list) else []
+        start_u = str(u.get("start_date"))[:10]
+        today_et = datetime.now(ET_TZ).strftime("%Y-%m-%d")
+        out["unified_50_50_oos"] = {
+            "start_date": start_u,
+            "last_date": str(u.get("last_date") or start_u)[:10],
+            "days_elapsed": int(_date_gap_days(start_u, today_et)),
+            "history_days": len(hist_u),
+            "initial_equity": round(seed_u, 2),
+            "current_equity": round(tot_u, 2),
+            "return_pct": round(ret_u, 2),
+            "mdd_pct": round(mdd_u, 2),
+            "btc_weight_pct": round(wb_pct, 1),
+            "tfsa_weight_pct": round(wt_pct, 1),
+            "drift_pct": round(drift_pct, 1),
+            "needs_rebalance": bool(drift_pct >= 10.0),
+            "rebalance_count": int(u.get("rebalance_count", 0) or 0),
+        }
+
+    return out
+
+
+def format_tfsa_unified_oos_telegram_block(config, state, snapshot=None, current_btc_price=None):
+    """Compact Telegram HTML section appended to /oos command showing TFSA v3 and 50:50 Unified live OOS."""
+    snap = snapshot
+    if snap is None and isinstance(state, dict) and isinstance(state.get("tfsa_oos"), dict):
+        try:
+            snap = get_tfsa_live_snapshot(seed_usd=_safe_num((config or {}).get("tfsa_seed_usd", 1000.0), 1000.0))
+        except Exception:
+            snap = None
+    sc = compute_tfsa_and_unified_oos_scorecard(config, state, snapshot=snap, current_btc_price=current_btc_price)
+    t_oos = sc.get("tfsa_oos")
+    u_oos = sc.get("unified_50_50_oos")
+    if not t_oos and not u_oos:
+        return "\n\n<b>🏦 [TFSA v3 · 50:50 통합 OOS]</b>\n• 미국 장마감 확정 후 자동 누적 시작 예정"
+
+    lines = ["\n\n<b>🏦 [TFSA v3 · 50:50 통합 실시간 OOS]</b>"]
+    if t_oos:
+        dxy_s = "⚠️긴축60%" if t_oos["dxy_tightening"] else "🟢정상"
+        lines.append(
+            f"• <b>TFSA v3 ({t_oos['start_date']}~ · {t_oos['history_days']}일):</b> "
+            f"<b>{t_oos['return_pct']:+.2f}%</b> (${t_oos['current_equity']:,.2f} · MDD -{t_oos['mdd_pct']:.2f}%)"
+        )
+        lines.append(
+            f"  └ 투자 {t_oos['invested_pct']:.0f}% / SGOV {t_oos['cash_sgov_pct']:.0f}% "
+            f"(이자 +${t_oos['total_sgov_yield_usd']:.2f} · 리밸 {t_oos['rebalance_count']}회 · DXY {dxy_s})"
+        )
+    if u_oos:
+        rb_tag = "⚡리밸런싱 필요(≥10%)" if u_oos["needs_rebalance"] else "⚪밴드 이내"
+        lines.append(
+            f"• <b>⚖️ 50:50 통합 ({u_oos['start_date']}~):</b> "
+            f"<b>{u_oos['return_pct']:+.2f}%</b> (${u_oos['current_equity']:,.2f} · MDD -{u_oos['mdd_pct']:.2f}%)"
+        )
+        lines.append(
+            f"  └ 현재 비중 BTC {u_oos['btc_weight_pct']:.1f}% : TFSA {u_oos['tfsa_weight_pct']:.1f}% "
+            f"(괴리 {u_oos['drift_pct']:.1f}%p · {rb_tag})"
+        )
+    return "\n".join(lines)

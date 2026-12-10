@@ -393,6 +393,18 @@ def sync_state_from_cloud(state, state_path=STATE_PATH, url=CLOUD_STATE_RAW_URL,
         state["last_tfsa_report_date"] = r_tfsa
         dirty = True
 
+    r_toos = remote.get("tfsa_oos") if isinstance(remote.get("tfsa_oos"), dict) else None
+    l_toos = state.get("tfsa_oos") if isinstance(state.get("tfsa_oos"), dict) else None
+    if r_toos and str(r_toos.get("last_closed_date", "")) > str((l_toos or {}).get("last_closed_date", "")):
+        state["tfsa_oos"] = r_toos
+        dirty = True
+
+    r_uoos = remote.get("unified_50_50_oos") if isinstance(remote.get("unified_50_50_oos"), dict) else None
+    l_uoos = state.get("unified_50_50_oos") if isinstance(state.get("unified_50_50_oos"), dict) else None
+    if r_uoos and str(r_uoos.get("last_date", "")) > str((l_uoos or {}).get("last_date", "")):
+        state["unified_50_50_oos"] = r_uoos
+        dirty = True
+
     r_dip_ms = int(remote.get("last_dip_alert_candle_ms", 0) or 0)
     l_dip_ms = int(state.get("last_dip_alert_candle_ms", 0) or 0)
     r_dip_trades = remote.get("dip_trades") if isinstance(remote.get("dip_trades"), list) else []
@@ -2369,13 +2381,24 @@ def get_oos_status_text(config, state, current_btc_price=None):
     )
     dip = sc["dip_summary"]
     hold_h = max(1, _safe_int(config.get("dip_alert_hold_bars", 24), 24)) * 5 / 60.0
+    extra_tfsa = ""
+    try:
+        import tfsa_portfolio
+        if isinstance(state.get("tfsa_oos"), dict) or isinstance(state.get("unified_50_50_oos"), dict):
+            extra_tfsa = tfsa_portfolio.format_tfsa_unified_oos_telegram_block(
+                config,
+                state,
+                current_btc_price=live_p if live_p > 0 else None,
+            )
+    except Exception:
+        extra_tfsa = ""
     return f"""<b>🧪 [실시간 미관측 OOS 점수판]</b>
 • <b>추적 시작:</b> {sc['oos_start_utc'][:10]} ({sc['days_elapsed']:.0f}일 경과 · {pos_txt})
 • <b>통합 모의잔고:</b> <b>{sc['model_c_return_pct']:+.2f}%</b> (${sc['current_equity']:,.0f} · MDD -{sc['model_c_mdd_pct']:.2f}%)
 • <b>동일기간 BTC 보유:</b> {btc_line} (알파 <b>{sc['alpha_vs_bh_pct']:+.2f}%p</b>)
 • <b>통합 완료 거래:</b> {sc['closed_trades']}전 {sc['wins']}승 {sc['losses']}패 (승률 {sc['win_rate_pct']:.1f}%)
 • <b>{hold_h:g}h 단타 내역:</b> {dip['closed_count']}전 {dip['wins']}승 {dip['losses']}패 ({dip['total_ret_pct']:+.2f}%)
-• <b>신뢰도 상태:</b> {sc['sample_status']}"""
+• <b>신뢰도 상태:</b> {sc['sample_status']}{extra_tfsa}"""
 
 
 if __name__ == "__main__":

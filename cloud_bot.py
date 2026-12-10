@@ -138,6 +138,16 @@ def run_cloud_monitor(state_path=STATE_PATH):
         except Exception as e:
             print(f"Error in 15:50 ET TFSA report: {e}")
 
+    # 5. Idempotent confirmed-close TFSA v3 + 50:50 Unified OOS paper-ledger booking
+    try:
+        import tfsa_portfolio
+        updated_oos, _ = tfsa_portfolio.sync_tfsa_and_unified_oos_state(config, state)
+        if updated_oos:
+            save_state(state, state_path=state_path)
+            print(f"Updated TFSA v3 + 50:50 Unified OOS ledger ({(state.get('tfsa_oos') or {}).get('last_closed_date')}).")
+    except Exception as e:
+        print(f"Error updating TFSA/Unified OOS ledger: {e}")
+
 
 def main():
     print("=" * 60)
