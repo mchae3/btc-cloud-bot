@@ -126,6 +126,8 @@ def run_cloud_monitor(state_path=STATE_PATH):
                     snapshot=snap,
                     seed_usd=seed_val,
                     header_tag="🏦 [15:50 ET 장마감 점검] TFSA 멀티ETF 비중",
+                    state=state,
+                    config=config,
                 )
                 if send_telegram_message(config.get("bot_token"), config.get("chat_id"), tfsa_msg):
                     print(f"Sent 15:50 ET TFSA Multi-ETF report for {today_toronto_str}!")

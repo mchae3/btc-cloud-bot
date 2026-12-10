@@ -173,7 +173,9 @@ def format_toronto_morning_preview(config, state):
     if bool(config.get("tfsa_alert_enabled", False)):
         try:
             import tfsa_portfolio
-            tfsa_block = tfsa_portfolio.format_tfsa_morning_line()
+            tfsa_block = tfsa_portfolio.format_tfsa_morning_line(
+                state=state, config=config, current_btc_price=cur_p
+            )
         except Exception:
             tfsa_block = ""
 
@@ -219,7 +221,7 @@ def dispatch_command(text, config, state, state_path=STATE_PATH, config_path=CON
             seed_val = _safe_float(args[0], 1000.0) if args else _safe_float(config.get("tfsa_seed_usd", 1000.0), 1000.0)
             if seed_val <= 0:
                 seed_val = 1000.0
-            return tfsa_portfolio.format_tfsa_telegram_report(seed_usd=seed_val), state
+            return tfsa_portfolio.format_tfsa_telegram_report(seed_usd=seed_val, state=state, config=config), state
 
         if cmd in ("/v3", "/v3_airbag", "/v2", "/v2_2h", "/v1"):
             preset_key = cmd.lstrip("/")
@@ -354,6 +356,8 @@ def check_scheduled_reports(config, state, now_tor=None, state_path=STATE_PATH):
                 msg = tfsa_portfolio.format_tfsa_telegram_report(
                     seed_usd=seed_val,
                     header_tag="🏦 TFSA 멀티ETF 15:50 ET 장마감 점검",
+                    state=state,
+                    config=config,
                 )
                 if send_telegram_message(token, chat_id, msg):
                     state["last_tfsa_report_date"] = today_str

@@ -678,8 +678,8 @@ def _alloc_line_str(profile):
     return " · ".join(parts) if parts else "SGOV 100%"
 
 
-def format_tfsa_morning_line(snapshot=None):
-    """Compact 2-line TFSA Multi-ETF summary appended to Toronto Morning Briefing."""
+def format_tfsa_morning_line(snapshot=None, state=None, config=None, current_btc_price=None):
+    """Compact TFSA v3 + 50:50 Unified (Grand Champion #1) summary appended to Toronto Morning Briefing."""
     snap = snapshot if snapshot is not None else get_tfsa_live_snapshot(seed_usd=1000.0)
     if not isinstance(snap, dict) or not snap.get("available"):
         return ""
@@ -690,13 +690,29 @@ def format_tfsa_morning_line(snapshot=None):
         dxy_tag = f"DXY긴축{int(round(mf.get('equityScalePct', 60)))}%" if mf.get("isTightening") else "DXY정상"
     else:
         dxy_tag = "v2폴백"
+    uni_line = ""
+    if isinstance(state, dict) and isinstance(state.get("unified_50_50_oos"), dict):
+        try:
+            sc = compute_tfsa_and_unified_oos_scorecard(
+                config or {}, state, snapshot=snap, current_btc_price=current_btc_price
+            )
+            uo = sc.get("unified_50_50_oos")
+            if uo:
+                rb_tag = "⚡리밸런싱 필요(≥10%)" if uo["needs_rebalance"] else "⚪밴드 이내"
+                uni_line = (
+                    f"\n• <b>🏆 50:50 통합(종합 1위):</b> BTC {uo['btc_weight_pct']:.0f}% : TFSA {uo['tfsa_weight_pct']:.0f}% "
+                    f"(OOS <b>{uo['return_pct']:+.2f}%</b> · {rb_tag})"
+                )
+        except Exception:
+            uni_line = ""
     return (
         f"\n• <b>🏦 TFSA 동적성장v3({dxy_tag}):</b> {_alloc_line_str(gr)} ({gr['action']['code']})"
         f"\n• <b>🛡️ TFSA 초안정(+GLD 3분할):</b> {_alloc_line_str(bal)}"
+        f"{uni_line}"
     )
 
 
-def format_tfsa_telegram_report(snapshot=None, seed_usd=1000.0, header_tag="🏦 TFSA 멀티ETF 저빈도 비중"):
+def format_tfsa_telegram_report(snapshot=None, seed_usd=1000.0, header_tag="🏦 TFSA 멀티ETF 저빈도 비중", state=None, config=None, current_btc_price=None):
     """Full HTML Telegram report for /tfsa command and weekday 15:50 ET close check."""
     snap = snapshot if snapshot is not None else get_tfsa_live_snapshot(seed_usd=seed_usd)
     if not isinstance(snap, dict) or not snap.get("available"):
@@ -716,6 +732,22 @@ def format_tfsa_telegram_report(snapshot=None, seed_usd=1000.0, header_tag="🏦
         )
     else:
         macro_line = f"💵 <b>달러 유동성(DXY):</b> {mf.get('label', '⚪ DXY 미수신 (v2 폴백 100%)')}\n\n"
+
+    unified_banner = ""
+    if isinstance(state, dict) and isinstance(state.get("unified_50_50_oos"), dict):
+        try:
+            sc = compute_tfsa_and_unified_oos_scorecard(
+                config or {}, state, snapshot=snap, current_btc_price=current_btc_price
+            )
+            uo = sc.get("unified_50_50_oos")
+            if uo:
+                rb_tag = "⚡리밸런싱 필요(≥10%)" if uo["needs_rebalance"] else "⚪밴드 이내"
+                unified_banner = (
+                    f"🏆 <b>종합 1위 (50:50 통합):</b> BTC {uo['btc_weight_pct']:.1f}% : TFSA {uo['tfsa_weight_pct']:.1f}% "
+                    f"· OOS <b>{uo['return_pct']:+.2f}%</b> (${uo['current_equity']:,.0f}) — {rb_tag}\n\n"
+                )
+        except Exception:
+            unified_banner = ""
 
     asset_lines = []
     for a in snap["assets"]:
@@ -737,6 +769,7 @@ def format_tfsa_telegram_report(snapshot=None, seed_usd=1000.0, header_tag="🏦
     return (
         f"<b>{header_tag} ({now_tor.strftime('%m/%d %H:%M %Z')})</b>\n"
         f"<i>기준: {mode_tag} · 시드 ${snap['seedUsd']:,.0f} · 15% 데드밴드</i>\n\n"
+        f"{unified_banner}"
         f"{macro_line}"
         f"<b>1️⃣ {gr['name']}</b> — {gr['action']['label']}\n"
         f"→ {_alloc_line_str(gr)}{change_note}\n\n"
@@ -1302,3 +1335,520 @@ def format_tfsa_unified_oos_telegram_block(config, state, snapshot=None, current
             f"(괴리 {u_oos['drift_pct']:.1f}%p · {rb_tag})"
         )
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Quant Backtest Engine API: TFSA v3 (H5_DXY40_M60) & 50:50 Unified (#1)
+# ---------------------------------------------------------------------------
+
+_HIST_CACHE_LOCK = threading.Lock()
+_HIST_CACHE = {"ts": 0.0, "etf": None, "dxy": None}
+
+
+def load_tfsa_historical_bars(merge_live=True):
+    """
+    Load 11-year historical daily bars (SOXL/TQQQ/UPRO/GLD + DX-Y.NYB) from local research caches
+    and optionally merge recent tail bars from Yahoo Finance (300s TTL, offline-safe fallback).
+    """
+    now_t = time.time()
+    with _HIST_CACHE_LOCK:
+        if _HIST_CACHE["etf"] is not None and (now_t - _HIST_CACHE["ts"]) < 300.0:
+            return _HIST_CACHE["etf"], _HIST_CACHE["dxy"]
+
+    base = Path(__file__).resolve().parent
+    etf_path = base / "web" / "research" / "battle_b_etf_cache.json"
+    ext_path = base / "web" / "research" / "external_alpha_cache.json"
+
+    etf_bars = {}
+    if etf_path.is_file():
+        raw = json.loads(etf_path.read_text(encoding="utf-8"))
+        etf_map = raw.get("etf") if isinstance(raw, dict) else {}
+        for s in TFSA_SYMBOLS:
+            if isinstance(etf_map, dict) and s in etf_map:
+                etf_bars[s] = list(etf_map[s])
+
+    dxy_bars = []
+    if ext_path.is_file():
+        raw_ext = json.loads(ext_path.read_text(encoding="utf-8"))
+        ym = raw_ext.get("yahoo_macro") if isinstance(raw_ext, dict) else {}
+        if isinstance(ym, dict) and DXY_SYMBOL in ym:
+            dxy_bars = list(ym[DXY_SYMBOL])
+
+    if merge_live:
+        for s in TFSA_SYMBOLS:
+            try:
+                live_b, _, _ = fetch_yahoo_etf_daily(s, range_str="6mo", ttl_sec=300.0, now_s=now_t)
+                by_d = {b["date"]: b for b in etf_bars.get(s, [])}
+                for b in live_b:
+                    by_d[b["date"]] = b
+                etf_bars[s] = [by_d[d] for d in sorted(by_d.keys())]
+            except Exception:
+                pass
+        try:
+            live_dxy, _, _ = fetch_yahoo_etf_daily(DXY_SYMBOL, range_str="6mo", ttl_sec=300.0, now_s=now_t)
+            by_d = {b["date"]: b for b in dxy_bars}
+            for b in live_dxy:
+                by_d[b["date"]] = b
+            dxy_bars = [by_d[d] for d in sorted(by_d.keys())]
+        except Exception:
+            pass
+
+    if not etf_bars.get("SOXL"):
+        raise ValueError("TFSA 과거 일봉 캐시(web/research/battle_b_etf_cache.json)를 찾을 수 없습니다.")
+
+    with _HIST_CACHE_LOCK:
+        _HIST_CACHE["ts"] = time.time()
+        _HIST_CACHE["etf"] = etf_bars
+        _HIST_CACHE["dxy"] = dxy_bars
+    return etf_bars, dxy_bars
+
+
+def _date_to_utc_sec(date_str):
+    return int(datetime.strptime(str(date_str)[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp())
+
+
+def run_tfsa_v3_backtest(
+    start_date=None,
+    end_date=None,
+    initial_balance=10000.0,
+    slip_rate=0.0005,
+    sgov_yield=0.04,
+    deadband_pct=DEFAULT_DEADBAND_PCT,
+    vol_target=DEFAULT_VOL_TARGET,
+    dxy_sma_len=DXY_SMA_LEN,
+    dxy_equity_mult=DXY_EQUITY_MULT,
+    exec_delay_days=0,
+    merge_live=True,
+):
+    """
+    Exact QIS-7 causal backtest for TFSA 동적 성장 v3 (H5_DXY40_M60), returning the
+    standard StrategyLab JSON result schema for seamless web chart & KPI rendering.
+    """
+    etf_bars, dxy_bars = load_tfsa_historical_bars(merge_live=merge_live)
+    soxl_bars = etf_bars["SOXL"]
+    dates = [b["date"] for b in soxl_bars]
+    n = len(dates)
+    if n < 65:
+        raise ValueError("TFSA 백테스트에 필요한 최소 일봉(65일)이 부족합니다.")
+
+    base_syms = ("SOXL", "TQQQ", "GLD")
+    aligned_open = {}
+    aligned_close = {}
+    ages = {}
+    for s in base_syms:
+        by_d = {b["date"]: b for b in etf_bars.get(s, [])}
+        op, cl, ag = [None] * n, [None] * n, [0] * n
+        seen = 0
+        for i, d in enumerate(dates):
+            b = by_d.get(d)
+            if b is not None and b.get("close") and b["close"] > 0:
+                seen += 1
+                op[i] = float(b.get("open") or b["close"])
+                cl[i] = float(b["close"])
+                ag[i] = seen
+        aligned_open[s] = op
+        aligned_close[s] = cl
+        ages[s] = ag
+
+    feats = {s: _compute_series_features(aligned_close[s], ann_factor=ANN_FACTOR) for s in base_syms}
+    trends = {s: _compute_sma_trend_history(aligned_close[s], feats[s]["sma40"], confirm_days=2)[0] for s in base_syms}
+    dxy_aligned = _align_causal_close_series(dxy_bars, dates)
+    dxy_sma = _compute_simple_sma(dxy_aligned, int(dxy_sma_len))
+
+    eq_mult_val = float(dxy_equity_mult)
+    weights = []
+    for i in range(n):
+        dxy_tight = bool(
+            dxy_aligned[i] is not None
+            and dxy_sma[i] is not None
+            and dxy_sma[i] > 0
+            and dxy_aligned[i] > dxy_sma[i]
+        )
+        cur_m = eq_mult_val if dxy_tight else 1.0
+        active = [s for s in base_syms if ages[s][i] >= 60 and trends[s][i]]
+        w = {}
+        if active:
+            raw_slot = min(0.60, 1.0 / float(len(active)))
+            for s in active:
+                sc = _fbvol_scale(feats[s]["rv5"][i], feats[s]["rv20"][i], vol_target=vol_target)
+                m = cur_m if s in ("SOXL", "TQQQ") else 1.0
+                w[s] = raw_slot * sc * m
+        weights.append(w)
+
+    s_str = str(start_date)[:10] if start_date else dates[60]
+    e_str = str(end_date)[:10] if end_date else dates[-1]
+    s_idx = next((i for i, d in enumerate(dates) if d >= s_str), None)
+    e_idx = max((i for i, d in enumerate(dates) if d <= e_str), default=None)
+    if s_idx is None or e_idx is None or e_idx <= s_idx:
+        raise ValueError(f"TFSA 백테스트 평가 구간에 유효한 거래일이 없습니다 ({s_str} ~ {e_str}).")
+
+    seed = max(1.0, float(initial_balance))
+    cash = seed
+    shares = {s: 0.0 for s in base_syms}
+    basis = {s: 0.0 for s in base_syms}
+    entry_dt = {s: None for s in base_syms}
+    entry_px = {s: 0.0 for s in base_syms}
+    db = float(deadband_pct) / 100.0
+    slip = max(0.0, float(slip_rate))
+    cy = max(0.0, float(sgov_yield))
+    dly = max(0, int(exec_delay_days))
+
+    peak = seed
+    mdd = 0.0
+    orders = 0
+    total_sgov_int = 0.0
+    realized_pnl = 0.0
+    trades = []
+    markers = []
+    daily_curve = []
+    prev_dt = None
+
+    for i in range(s_idx, e_idx + 1):
+        d_str = dates[i]
+        cur_dt = datetime.strptime(d_str, "%Y-%m-%d")
+        if prev_dt is not None and cash > 0.0 and cy > 0.0:
+            gap = (cur_dt - prev_dt).days
+            if gap > 0:
+                interest = cash * ((1.0 + cy) ** (gap / 365.25) - 1.0)
+                cash += interest
+                total_sgov_int += interest
+        prev_dt = cur_dt
+
+        # Mark at open
+        eq_open = cash + sum(shares[s] * (aligned_open[s][i] or aligned_close[s][i] or 0.0) for s in base_syms)
+        if eq_open > peak:
+            peak = eq_open
+        if peak > 0:
+            mdd = max(mdd, (peak - eq_open) / peak)
+
+        # Causal signal from i - 1 - dly executed at day i OPEN
+        sig_i = i - 1 - dly
+        if sig_i >= s_idx:
+            tw_map = weights[sig_i]
+            sells = []
+            buys = []
+            for s in base_syms:
+                px = aligned_open[s][i]
+                if not px or px <= 0:
+                    continue
+                cw = (shares[s] * px / eq_open) if eq_open > 1e-9 else 0.0
+                tw = max(0.0, float(tw_map.get(s, 0.0)))
+                flipped = (cw <= 1e-6 and tw > 1e-6) or (cw > 1e-6 and tw <= 1e-6)
+                if not flipped and abs(tw - cw) < db:
+                    continue
+                t_val = eq_open * tw
+                c_val = shares[s] * px
+                if t_val < c_val - 1e-6:
+                    sells.append((s, px, tw, c_val, t_val))
+                elif t_val > c_val + 1e-6:
+                    buys.append((s, px, tw, c_val, t_val))
+
+            for s, px, tw, c_val, t_val in sells:
+                q_sell = shares[s] if tw <= 1e-6 else min(shares[s], max(0.0, (c_val - t_val) / px))
+                if q_sell <= 1e-12:
+                    continue
+                frac = min(1.0, q_sell / max(shares[s], 1e-12))
+                sold_basis = basis[s] * frac
+                fill_px = px * (1.0 - slip)
+                proc = q_sell * fill_px
+                pnl = proc - sold_basis
+                realized_pnl += pnl
+                cash += proc
+                shares[s] = 0.0 if tw <= 1e-6 else max(0.0, shares[s] - q_sell)
+                basis[s] = 0.0 if tw <= 1e-6 else max(0.0, basis[s] - sold_basis)
+                orders += 1
+                if tw <= 1e-6 or frac >= 0.99:
+                    trades.append({
+                        "entry_time": f"{entry_dt[s] or d_str} 14:30 UTC",
+                        "entry_price": round(entry_px[s] or fill_px, 4),
+                        "exit_time": f"{d_str} 14:30 UTC",
+                        "exit_price": round(fill_px, 4),
+                        "bars_held": max(1, _date_gap_days(entry_dt[s] or d_str, d_str)),
+                        "pnl_usdt": round(pnl, 2),
+                        "return_pct": round((pnl / sold_basis * 100.0) if sold_basis > 1e-9 else 0.0, 2),
+                        "reason": f"{s} 청산",
+                    })
+                    entry_dt[s] = None
+                    entry_px[s] = 0.0
+                    markers.append({
+                        "time": _date_to_utc_sec(d_str),
+                        "position": "aboveBar",
+                        "color": "#2ec4b6" if pnl >= 0 else "#ff4d6d",
+                        "shape": "arrowDown",
+                        "text": f"{s} SELL",
+                    })
+
+            for s, px, tw, c_val, t_val in buys:
+                spend = min(cash, max(0.0, t_val - c_val))
+                if spend <= 1e-6:
+                    continue
+                fill_px = px * (1.0 + slip)
+                q_buy = spend / fill_px
+                was_empty = shares[s] <= 1e-12
+                cash -= spend
+                shares[s] += q_buy
+                basis[s] += spend
+                orders += 1
+                if was_empty:
+                    entry_dt[s] = d_str
+                    entry_px[s] = fill_px
+                    markers.append({
+                        "time": _date_to_utc_sec(d_str),
+                        "position": "belowBar",
+                        "color": "#38bdf8",
+                        "shape": "arrowUp",
+                        "text": f"{s} {tw * 100:.0f}%",
+                    })
+
+        eq_close = cash + sum(shares[s] * (aligned_close[s][i] or 0.0) for s in base_syms)
+        if eq_close > peak:
+            peak = eq_close
+        if peak > 0:
+            mdd = max(mdd, (peak - eq_close) / peak)
+        daily_curve.append((d_str, eq_close))
+
+    final_eq = daily_curve[-1][1]
+    d0 = datetime.strptime(daily_curve[0][0], "%Y-%m-%d")
+    d1 = datetime.strptime(daily_curve[-1][0], "%Y-%m-%d")
+    yrs = max((d1 - d0).days / 365.25, 1.0 / 365.25)
+    cagr = ((final_eq / seed) ** (1.0 / yrs) - 1.0) * 100.0 if final_eq > 0 else -100.0
+    rets = [daily_curve[k][1] / daily_curve[k - 1][1] - 1.0 for k in range(1, len(daily_curve)) if daily_curve[k - 1][1] > 0]
+    mu = sum(rets) / len(rets) if rets else 0.0
+    var = sum((x - mu) ** 2 for x in rets) / max(1, len(rets) - 1) if len(rets) > 1 else 0.0
+    sh = (mu / math.sqrt(var) * math.sqrt(ANN_FACTOR)) if var > 1e-18 else 0.0
+    wins = [t for t in trades if t["pnl_usdt"] > 0]
+    losses = [t for t in trades if t["pnl_usdt"] < 0]
+    gp = sum(t["pnl_usdt"] for t in wins)
+    gl = abs(sum(t["pnl_usdt"] for t in losses))
+    unr = sum(shares[s] * (aligned_close[s][e_idx] or 0.0) - basis[s] for s in base_syms)
+
+    eq_pts = [{"time": _date_to_utc_sec(d), "equity": round(e, 2)} for d, e in daily_curve]
+    return {
+        "strategy_title": f"🏦 [TFSA 1위] TFSA 동적성장 v3 (SOXL·TQQQ·GLD · DXY{int(dxy_sma_len)} {int(round(eq_mult_val * 100))}% · FBVol{int(vol_target)})",
+        "initial_balance": round(seed, 2),
+        "final_balance": round(final_eq, 2),
+        "total_return_pct": round((final_eq / seed - 1.0) * 100.0, 2),
+        "total_pnl_usdt": round(final_eq - seed, 2),
+        "cagr_pct": round(cagr, 2),
+        "total_trades": len(trades),
+        "winning_trades": len(wins),
+        "losing_trades": len(losses),
+        "breakeven_trades": len(trades) - len(wins) - len(losses),
+        "orders": orders,
+        "win_rate": round(len(wins) / len(trades) * 100.0, 2) if trades else 0.0,
+        "profit_factor": round(gp / gl, 2) if gl > 1e-9 else None,
+        "profit_factor_status": "finite" if gl > 1e-9 else ("no_losses" if gp > 0 else "no_closed_pnl"),
+        "max_drawdown_pct": round(mdd * 100.0, 2),
+        "avg_bars_held": round(sum(t["bars_held"] for t in trades) / len(trades), 1) if trades else 0.0,
+        "equity_curve": eq_pts,
+        "daily_curve": daily_curve,
+        "markers": markers[-500:],
+        "recent_trades": trades[-50:],
+        "all_trades": trades,
+        "realized_pnl_usdt": round(realized_pnl, 2),
+        "unrealized_pnl_usdt": round(unr, 2),
+        "total_cash_yield_usdt": round(total_sgov_int, 2),
+        "tested_candle_count": len(daily_curve),
+        "warmup_candle_count": s_idx,
+        "start_utc": f"{daily_curve[0][0]}T00:00:00Z",
+        "end_utc": f"{daily_curve[-1][0]}T21:00:00Z",
+        "sharpe_daily": round(sh, 2),
+        "warnings": [f"TFSA 비과세·수수료 0% · 편도 슬리피지 {slip * 100:.2f}% · 유휴현금 SGOV 연 {cy * 100:.1f}% (총 이자 ${total_sgov_int:,.2f})"],
+        "execution_model": "us_market_open (익일 시가 체결 · 15% 데드밴드 · DXY40 강달러 필터)",
+        "risk_model": f"Active-Sleeve 60% Cap + Fast-Brake Vol {int(vol_target)}% + DXY{int(dxy_sma_len)} Macro Filter",
+    }
+
+
+def run_unified_50_50_backtest(
+    btc_daily_equity,
+    start_date=None,
+    end_date=None,
+    initial_balance=10000.0,
+    btc_weight_pct=50.0,
+    deadband_pct=10.0,
+    transfer_fee_pct=0.20,
+    delay_days=1,
+    tfsa_slip_rate=0.0005,
+    sgov_yield=0.04,
+    dxy_sma_len=DXY_SMA_LEN,
+    dxy_equity_mult=DXY_EQUITY_MULT,
+    vol_target=DEFAULT_VOL_TARGET,
+    merge_live=True,
+):
+    """
+    Grand Champion #1 Unified Cross-Asset Backtest:
+      BTC v3 (H2_Cap50) + TFSA 동적 성장 v3 (H5_DXY40_M60) with lagged drift-band rebalancing.
+    Returns standard StrategyLab JSON result schema.
+    """
+    btc_by_d = {}
+    for pt in (btc_daily_equity or []):
+        ds = datetime.fromtimestamp(int(pt["time"]), tz=timezone.utc).strftime("%Y-%m-%d")
+        v = float(pt["equity"])
+        if v > 0:
+            btc_by_d[ds] = v
+    if len(btc_by_d) < 5:
+        raise ValueError("BTC v3 일별 자산 곡선이 부족해 통합 백테스트를 실행할 수 없습니다.")
+
+    btc_dates = sorted(btc_by_d.keys())
+    s_req = str(start_date)[:10] if start_date else btc_dates[0]
+    e_req = str(end_date)[:10] if end_date else btc_dates[-1]
+    s_eff = max(s_req, btc_dates[0])
+    e_eff = min(e_req, btc_dates[-1])
+
+    tfsa_res = run_tfsa_v3_backtest(
+        start_date=s_eff,
+        end_date=e_eff,
+        initial_balance=initial_balance,
+        slip_rate=tfsa_slip_rate,
+        sgov_yield=sgov_yield,
+        deadband_pct=DEFAULT_DEADBAND_PCT,
+        vol_target=vol_target,
+        dxy_sma_len=dxy_sma_len,
+        dxy_equity_mult=dxy_equity_mult,
+        merge_live=merge_live,
+    )
+    tfsa_by_d = {d: float(e) for d, e in tfsa_res["daily_curve"]}
+    t_first = tfsa_res["daily_curve"][0][0]
+    t_last = tfsa_res["daily_curve"][-1][0]
+
+    dates = [d for d in btc_dates if max(s_eff, t_first) <= d <= min(e_eff, t_last)]
+    if len(dates) < 2:
+        raise ValueError("BTC와 TFSA의 공통 평가 일자가 부족합니다.")
+
+    btc_arr = []
+    tfsa_arr = []
+    last_t = tfsa_by_d[t_first]
+    for d in dates:
+        btc_arr.append(btc_by_d[d])
+        if d in tfsa_by_d:
+            last_t = tfsa_by_d[d]
+        tfsa_arr.append(last_t)
+
+    seed = max(1.0, float(initial_balance))
+    wb = min(1.0, max(0.0, float(btc_weight_pct) / 100.0))
+    wt = 1.0 - wb
+    db = max(0.0, float(deadband_pct) / 100.0)
+    tfee = max(0.0, float(transfer_fee_pct) / 100.0)
+    dly = max(0, int(delay_days))
+
+    val_b = seed * wb
+    val_t = seed * wt
+    cur_b_hist = [wb]
+    peak = seed
+    mdd = 0.0
+    total_fee = 0.0
+    rebal_cnt = 0
+    curve = [(dates[0], seed)]
+    trades = []
+    markers = []
+    prev_rebal_date = dates[0]
+    prev_rebal_eq = seed
+
+    for i in range(1, len(dates)):
+        val_b *= (btc_arr[i] / btc_arr[i - 1]) if btc_arr[i - 1] > 0 else 1.0
+        val_t *= (tfsa_arr[i] / tfsa_arr[i - 1]) if tfsa_arr[i - 1] > 0 else 1.0
+        tot = val_b + val_t
+        cur_wb = (val_b / tot) if tot > 0 else wb
+        cur_b_hist.append(cur_wb)
+
+        lag_pos = len(cur_b_hist) - 1 - dly
+        if 0.0 < wb < 1.0 and lag_pos >= 0 and tot > 0 and abs(wb - cur_b_hist[lag_pos]) >= db:
+            shift_usd = abs(wb - cur_wb) * tot
+            fee = shift_usd * tfee
+            tot_after = max(0.0, tot - fee)
+            direction = "BTC→TFSA" if cur_wb > wb else "TFSA→BTC"
+            seg_pnl = tot_after - prev_rebal_eq
+            trades.append({
+                "entry_time": f"{prev_rebal_date} 00:00 UTC",
+                "entry_price": round(prev_rebal_eq, 2),
+                "exit_time": f"{dates[i]} 00:00 UTC",
+                "exit_price": round(tot_after, 2),
+                "bars_held": max(1, _date_gap_days(prev_rebal_date, dates[i])),
+                "pnl_usdt": round(seg_pnl, 2),
+                "return_pct": round((seg_pnl / prev_rebal_eq * 100.0) if prev_rebal_eq > 0 else 0.0, 2),
+                "reason": f"리밸런싱 ({direction} · BTC {cur_wb * 100:.0f}%→{wb * 100:.0f}%)",
+            })
+            markers.append({
+                "time": _date_to_utc_sec(dates[i]),
+                "position": "aboveBar" if cur_wb > wb else "belowBar",
+                "color": "#f59e0b",
+                "shape": "circle",
+                "text": f"REBAL {direction}",
+            })
+            val_b = tot_after * wb
+            val_t = tot_after * wt
+            tot = tot_after
+            cur_b_hist[-1] = wb
+            total_fee += fee
+            rebal_cnt += 1
+            prev_rebal_date = dates[i]
+            prev_rebal_eq = tot
+
+        if tot > peak:
+            peak = tot
+        if peak > 0:
+            mdd = max(mdd, (peak - tot) / peak)
+        curve.append((dates[i], tot))
+
+    final_eq = curve[-1][1]
+    d0 = datetime.strptime(curve[0][0], "%Y-%m-%d")
+    d1 = datetime.strptime(curve[-1][0], "%Y-%m-%d")
+    yrs = max((d1 - d0).days / 365.25, 1.0 / 365.25)
+    cagr = ((final_eq / seed) ** (1.0 / yrs) - 1.0) * 100.0 if final_eq > 0 else -100.0
+    rets = [curve[k][1] / curve[k - 1][1] - 1.0 for k in range(1, len(curve)) if curve[k - 1][1] > 0]
+    mu = sum(rets) / len(rets) if rets else 0.0
+    var = sum((x - mu) ** 2 for x in rets) / max(1, len(rets) - 1) if len(rets) > 1 else 0.0
+    sh = (mu / math.sqrt(var) * math.sqrt(365.25)) if var > 1e-18 else 0.0
+
+    # Solo benchmarks over identical window
+    btc_solo_ret = (btc_arr[-1] / btc_arr[0] - 1.0) * 100.0 if btc_arr[0] > 0 else 0.0
+    tfsa_solo_ret = (tfsa_arr[-1] / tfsa_arr[0] - 1.0) * 100.0 if tfsa_arr[0] > 0 else 0.0
+    wins = [t for t in trades if t["pnl_usdt"] > 0]
+    losses = [t for t in trades if t["pnl_usdt"] < 0]
+    gp = sum(t["pnl_usdt"] for t in wins)
+    gl = abs(sum(t["pnl_usdt"] for t in losses))
+    realized = sum(t["pnl_usdt"] for t in trades)
+    unrealized = (final_eq - seed) - realized
+
+    eq_pts = [{"time": _date_to_utc_sec(d), "equity": round(e, 2)} for d, e in curve]
+    return {
+        "strategy_title": f"🏆 [종합 1위] {int(round(wb * 100))}:{int(round(wt * 100))} 통합 (BTC v3 + TFSA v3 DXY{int(dxy_sma_len)} · {deadband_pct:g}% 밴드)",
+        "initial_balance": round(seed, 2),
+        "final_balance": round(final_eq, 2),
+        "total_return_pct": round((final_eq / seed - 1.0) * 100.0, 2),
+        "total_pnl_usdt": round(final_eq - seed, 2),
+        "cagr_pct": round(cagr, 2),
+        "total_trades": len(trades),
+        "winning_trades": len(wins),
+        "losing_trades": len(losses),
+        "breakeven_trades": len(trades) - len(wins) - len(losses),
+        "orders": rebal_cnt,
+        "win_rate": round(len(wins) / len(trades) * 100.0, 2) if trades else 0.0,
+        "profit_factor": round(gp / gl, 2) if gl > 1e-9 else None,
+        "profit_factor_status": "finite" if gl > 1e-9 else ("no_losses" if gp > 0 else "no_closed_pnl"),
+        "max_drawdown_pct": round(mdd * 100.0, 2),
+        "avg_bars_held": round(sum(t["bars_held"] for t in trades) / len(trades), 1) if trades else 0.0,
+        "equity_curve": eq_pts,
+        "markers": markers[-500:],
+        "recent_trades": trades[-50:],
+        "all_trades": trades,
+        "realized_pnl_usdt": round(realized, 2),
+        "unrealized_pnl_usdt": round(unrealized, 2),
+        "tested_candle_count": len(curve),
+        "warmup_candle_count": 0,
+        "start_utc": f"{curve[0][0]}T00:00:00Z",
+        "end_utc": f"{curve[-1][0]}T23:55:00Z",
+        "sharpe_daily": round(sh, 2),
+        "sleeve_breakdown": {
+            "btc_v3_solo_return_pct": round(btc_solo_ret, 2),
+            "tfsa_v3_solo_return_pct": round(tfsa_solo_ret, 2),
+            "rebalance_count": rebal_cnt,
+            "rebal_per_yr": round(rebal_cnt / yrs, 2),
+            "total_transfer_fee_usd": round(total_fee, 2),
+        },
+        "warnings": [
+            f"🏆 통합 구성: BTC v3 단독 {btc_solo_ret:+.1f}% + TFSA v3 단독 {tfsa_solo_ret:+.1f}% → {int(round(wb*100))}:{int(round(wt*100))} 리밸런싱 {rebal_cnt}회 (연 {rebal_cnt/yrs:.2f}회 · 이체비 ${total_fee:,.2f} · 1일 지연)"
+        ],
+        "execution_model": f"cross_asset_daily (1일 이체 지연 · {transfer_fee_pct:g}% 이체비용 · {deadband_pct:g}% 드리프트 밴드)",
+        "risk_model": "BTC v3 (Dual40·Vol75·단타50%캡) + TFSA v3 (STG 60%캡·DXY40·FBVol60·SGOV)",
+    }
